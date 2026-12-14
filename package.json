@@ -15,7 +15,12 @@
     "db:down": "docker compose down",
     "db:status": "docker compose ps postgres",
     "db:logs": "docker compose logs --tail=100 postgres",
-    "db:check": "tsx scripts/db-check.ts"
+    "db:check": "tsx scripts/db-check.ts",
+    "db:migrate": "tsx scripts/db-migrate.ts up",
+    "db:migrate:down": "tsx scripts/db-migrate.ts down",
+    "db:migrate:status": "tsx scripts/db-migrate.ts status",
+    "db:migrate:create": "tsx scripts/db-migrate.ts create",
+    "test:db": "tsx --test server/database/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -26,6 +31,7 @@
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "node-pg-migrate": "9.0.1",
     "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

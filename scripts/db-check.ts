@@ -3,7 +3,7 @@
  *
  * Chạy: bun run db:check   (hoặc: npx tsx scripts/db-check.ts)
  *
- * Nguồn chuỗi kết nối:
+ * Nguồn chuỗi kết nối (xem server/database/targets.ts):
  * - Database chính: DATABASE_URL; nếu để trống (giai đoạn chuyển tiếp, app vẫn dùng SQLite)
  *   thì dựng từ POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB / POSTGRES_PORT của Docker cục bộ.
  * - Database test: TEST_DATABASE_URL; nếu để trống thì dùng union_hust_test trên cùng máy chủ Docker.
@@ -14,37 +14,22 @@ import {
   loadServerEnv,
   maskConnectionString,
 } from '../server/config/env.ts';
+import {
+  resolveDatabaseTarget,
+  sslOptionsFor,
+  type DatabaseTarget,
+} from '../server/database/targets.ts';
 
-interface Target {
-  label: string;
-  url: string;
-  source: string;
-}
-
-function isLocalHost(connectionString: string): boolean {
-  const host = new URL(connectionString).hostname;
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
-}
-
-function dockerUrl(databaseName: string): string {
-  const user = encodeURIComponent(process.env.POSTGRES_USER?.trim() || 'union');
-  const password = encodeURIComponent(
-    process.env.POSTGRES_PASSWORD?.trim() || 'union_dev_password'
-  );
-  const port = process.env.POSTGRES_PORT?.trim() || '5432';
-  return `postgresql://${user}:${password}@localhost:${port}/${databaseName}`;
-}
-
-async function checkTarget(target: Target): Promise<boolean> {
+async function checkTarget(target: DatabaseTarget): Promise<boolean> {
   console.log(`\n▶ ${target.label}`);
   console.log(`  Nguồn cấu hình : ${target.source}`);
-  console.log(`  Kết nối tới    : ${maskConnectionString(target.url)}`);
+  console.log(`  Kết nối tới    : ${maskConnectionString(target.connectionString)}`);
 
   const client = new pg.Client({
-    connectionString: target.url,
+    connectionString: target.connectionString,
     connectionTimeoutMillis: 5000,
     // Máy chủ cloud: bắt buộc TLS có xác thực chứng chỉ. Docker cục bộ: không dùng TLS.
-    ssl: isLocalHost(target.url) ? false : { rejectUnauthorized: true },
+    ssl: sslOptionsFor(target),
   });
 
   try {
@@ -74,7 +59,7 @@ async function checkTarget(target: Target): Promise<boolean> {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.log(`  ✘ Không thể kết nối: ${message}`);
-    if (isLocalHost(target.url)) {
+    if (target.isLocal) {
       console.log('    Gợi ý: chạy "bun run db:up" và kiểm tra Docker Desktop đang hoạt động.');
     }
     return false;
@@ -86,27 +71,9 @@ async function checkTarget(target: Target): Promise<boolean> {
 async function main() {
   const { env } = loadServerEnv();
 
-  const targets: Target[] = [
-    env.databaseUrl
-      ? { label: 'Database chính', url: env.databaseUrl, source: 'DATABASE_URL' }
-      : {
-          label: 'Database chính (Docker cục bộ)',
-          url: dockerUrl(process.env.POSTGRES_DB?.trim() || 'union_hust_dev'),
-          source:
-            'POSTGRES_* (DATABASE_URL đang để trống – ứng dụng vẫn dùng SQLite tới B1-T3)',
-        },
-  ];
-
+  const targets: DatabaseTarget[] = [resolveDatabaseTarget('dev', env)];
   if (!env.isProduction) {
-    targets.push(
-      env.testDatabaseUrl
-        ? { label: 'Database kiểm thử', url: env.testDatabaseUrl, source: 'TEST_DATABASE_URL' }
-        : {
-            label: 'Database kiểm thử (Docker cục bộ)',
-            url: dockerUrl('union_hust_test'),
-            source: 'POSTGRES_* + union_hust_test',
-          }
-    );
+    targets.push(resolveDatabaseTarget('test', env));
   }
 
   console.log(`UNION HUST – kiểm tra kết nối PostgreSQL (APP_ENV=${env.appEnv})`);
