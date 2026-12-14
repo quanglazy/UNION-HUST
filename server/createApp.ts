@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import express, {
   type Express,
   type NextFunction,
@@ -8,9 +9,16 @@ import express, {
 import {
   type AccountStore,
   createAccountStore,
-  DatabaseConfigError,
   type StoredAccount,
 } from './db.ts';
+import {
+  DatabaseConfigError,
+  DatabaseSchemaError,
+  DatabaseUnavailableError,
+  DuplicateEmailError,
+  describeDatabaseError,
+  isConnectivityError,
+} from './database/errors.ts';
 import {
   isEmailServiceConfigured,
   sendPasswordResetEmail,
@@ -80,18 +88,28 @@ const SAFE_DATA_IMAGE_REGEX =
   /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_AVATAR_DATA_URL_LENGTH = 480_000;
 
-export function hashPassword(password: string): { salt: string; hash: string } {
+// scrypt bất đồng bộ (không chặn event loop). Tham số GIỮ NGUYÊN như scryptSync trước đây
+// (khóa 64 byte, N=16384, r=8, p=1 mặc định của Node) nên mật khẩu đã hash bằng cơ chế cũ vẫn xác minh được.
+const scryptAsync = promisify(crypto.scrypt) as (
+  password: string,
+  salt: string,
+  keylen: number
+) => Promise<Buffer>;
+
+export async function hashPassword(
+  password: string
+): Promise<{ salt: string; hash: string }> {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)).toString('hex');
   return { salt, hash: derived };
 }
 
-export function verifyPassword(
+export async function verifyPassword(
   password: string,
   salt: string,
   expectedHash: string
-): boolean {
-  const actual = crypto.scryptSync(password, salt, 64);
+): Promise<boolean> {
+  const actual = await scryptAsync(password, salt, 64);
   const expected = Buffer.from(expectedHash, 'hex');
   if (actual.length !== expected.length) return false;
   return crypto.timingSafeEqual(actual, expected);
@@ -430,15 +448,29 @@ export async function createApp(
         return;
       }
 
-      const { salt, hash } = hashPassword(password);
+      const { salt, hash } = await hashPassword(password);
       const userId = `u-${crypto.randomBytes(10).toString('hex')}`;
-      const created = await store.createUser({
-        id: userId,
-        email,
-        passwordSalt: salt,
-        passwordHash: hash,
-        defaultAvatar: DEFAULT_AVATAR,
-      });
+      let created: StoredAccount;
+      try {
+        created = await store.createUser({
+          id: userId,
+          email,
+          passwordSalt: salt,
+          passwordHash: hash,
+          defaultAvatar: DEFAULT_AVATAR,
+        });
+      } catch (err) {
+        // Đăng ký đồng thời cùng email: yêu cầu đến sau nhận đúng phản hồi 409 như khi đăng ký tuần tự.
+        if (err instanceof DuplicateEmailError) {
+          res.status(409).json({
+            error:
+              'Email này đã được đăng ký tài khoản UNION HUST. Vui lòng chuyển sang trang Đăng nhập.',
+            field: 'email',
+          });
+          return;
+        }
+        throw err;
+      }
 
       // Attempt real verification email ONLY if email provider is configured (never fake verification)
       let verificationEmailSent = false;
@@ -509,7 +541,7 @@ export async function createApp(
       const user = await store.findUserByEmail(email);
       if (
         !user ||
-        !verifyPassword(password, user.passwordSalt, user.passwordHash)
+        !(await verifyPassword(password, user.passwordSalt, user.passwordHash))
       ) {
         res.status(401).json({
           error:
@@ -588,11 +620,11 @@ export async function createApp(
         }
 
         if (
-          !verifyPassword(
+          !(await verifyPassword(
             currentPassword,
             auth.user.passwordSalt,
             auth.user.passwordHash
-          )
+          ))
         ) {
           res.status(400).json({
             error: 'Mật khẩu hiện tại chưa chính xác.',
@@ -625,7 +657,7 @@ export async function createApp(
           return;
         }
 
-        const { salt, hash } = hashPassword(newPassword);
+        const { salt, hash } = await hashPassword(newPassword);
         await store.updateUserPassword(auth.user.id, salt, hash);
         await store.clearRateLimit(rateKey);
         // Revoke all other sessions on password change
@@ -757,7 +789,7 @@ export async function createApp(
           return;
         }
 
-        const { salt, hash } = hashPassword(newPassword);
+        const { salt, hash } = await hashPassword(newPassword);
         await store.updateUserPassword(consumed.userId, salt, hash);
         await store.deleteUserSessions(consumed.userId);
 
@@ -1213,11 +1245,24 @@ export async function createApp(
     }
   );
 
-  // Unified JSON error handler for API routes
+  // Unified JSON error handler for API routes.
+  // Chi tiết lỗi chỉ ghi vào log máy chủ (không có mật khẩu, chuỗi kết nối hay dữ liệu người dùng);
+  // phản hồi API luôn là thông báo chung.
   app.use(
     (err: unknown, req: Request, res: Response, _next: NextFunction) => {
-      if (err instanceof DatabaseConfigError) {
-        res.status(503).json({ error: err.message });
+      const databaseDown =
+        err instanceof DatabaseConfigError ||
+        err instanceof DatabaseSchemaError ||
+        err instanceof DatabaseUnavailableError ||
+        isConnectivityError(err);
+      console.error(
+        `[api] ${req.method} ${req.path} thất bại: ${describeDatabaseError(err)}`
+      );
+      if (databaseDown) {
+        res.status(503).json({
+          error:
+            'Hệ thống dữ liệu UNION HUST tạm thời không khả dụng. Vui lòng thử lại sau.',
+        });
         return;
       }
       if (req.path.startsWith('/api/')) {

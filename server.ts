@@ -3,6 +3,11 @@ import path from 'node:path';
 import express from 'express';
 import { EnvConfigError, loadServerEnv } from './server/config/env.ts';
 import { createApp } from './server/createApp.ts';
+import {
+  DatabaseConfigError,
+  DatabaseSchemaError,
+  DatabaseUnavailableError,
+} from './server/database/errors.ts';
 
 async function startServer() {
   // Nạp .env và kiểm tra cấu hình TRƯỚC khi khởi tạo app/database.
@@ -14,7 +19,11 @@ async function startServer() {
   const PORT = env.port;
   const IS_PROD = process.env.NODE_ENV === 'production';
 
-  const { app } = await createApp();
+  // Kết nối PostgreSQL và kiểm tra migration/schema MỘT LẦN trước khi nhận request.
+  const { app, store } = await createApp();
+  if ('label' in store) {
+    console.log(`[db] PostgreSQL sẵn sàng: ${String(store.label)} – migration và schema hợp lệ.`);
+  }
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -45,6 +54,15 @@ startServer().catch((err) => {
   if (err instanceof EnvConfigError) {
     console.error(`[env] ${err.message}`);
     console.error('[env] Kiểm tra lại file .env (tham khảo .env.example).');
+  } else if (err instanceof DatabaseConfigError) {
+    console.error(`[db] Cấu hình database không hợp lệ: ${err.message}`);
+  } else if (err instanceof DatabaseUnavailableError) {
+    console.error(`[db] ${err.message}`);
+    console.error(
+      '[db] Gợi ý: kiểm tra PostgreSQL đang chạy ("bun run db:up", "bun run db:check") và thông tin trong DATABASE_URL.'
+    );
+  } else if (err instanceof DatabaseSchemaError) {
+    console.error(`[db] Từ chối khởi động: ${err.message}`);
   } else {
     console.error('Failed to start server:', err);
   }

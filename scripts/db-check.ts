@@ -4,7 +4,7 @@
  * Chạy: bun run db:check   (hoặc: npx tsx scripts/db-check.ts)
  *
  * Nguồn chuỗi kết nối (xem server/database/targets.ts):
- * - Database chính: DATABASE_URL; nếu để trống (giai đoạn chuyển tiếp, app vẫn dùng SQLite)
+ * - Database chính: DATABASE_URL; nếu để trống (chỉ áp dụng cho công cụ db:*, ứng dụng vẫn bắt buộc DATABASE_URL)
  *   thì dựng từ POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB / POSTGRES_PORT của Docker cục bộ.
  * - Database test: TEST_DATABASE_URL; nếu để trống thì dùng union_hust_test trên cùng máy chủ Docker.
  */
@@ -16,7 +16,7 @@ import {
 } from '../server/config/env.ts';
 import {
   resolveDatabaseTarget,
-  sslOptionsFor,
+  pgConfigFor,
   type DatabaseTarget,
 } from '../server/database/targets.ts';
 
@@ -25,12 +25,14 @@ async function checkTarget(target: DatabaseTarget): Promise<boolean> {
   console.log(`  Nguồn cấu hình : ${target.source}`);
   console.log(`  Kết nối tới    : ${maskConnectionString(target.connectionString)}`);
 
-  const client = new pg.Client({
-    connectionString: target.connectionString,
-    connectionTimeoutMillis: 5000,
-    // Máy chủ cloud: bắt buộc TLS có xác thực chứng chỉ. Docker cục bộ: không dùng TLS.
-    ssl: sslOptionsFor(target),
-  });
+  let client: pg.Client;
+  try {
+    // Máy chủ cloud: bắt buộc TLS có xác thực chứng chỉ (hỗ trợ CA riêng). Docker cục bộ: không TLS.
+    client = new pg.Client({ ...pgConfigFor(target), connectionTimeoutMillis: 5000 });
+  } catch (err) {
+    console.log(`  ✘ Cấu hình kết nối không hợp lệ: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
 
   try {
     await client.connect();

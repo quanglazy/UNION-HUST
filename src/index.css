@@ -1,4 +1,6 @@
-@import "tailwindcss";
+/* Tailwind chỉ quét mã giao diện: thư mục src/ và index.html (không quét server/, scripts/, docs/...). */
+@import "tailwindcss" source(".");
+@source "../index.html";
 
 @theme {
   --font-sans: "Be Vietnam Pro", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;

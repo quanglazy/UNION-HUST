@@ -87,6 +87,7 @@ async function main(): Promise<number> {
     if (!name) throw new UsageError('Thiếu tên migration. Ví dụ: db:migrate:create -- add-friendships');
     const file = createMigrationFile(name);
     console.log(`Đã tạo: ${file}`);
+    console.log('Nhớ thêm tên migration vào server/database/migrationManifest.ts và cập nhật server/database/schema/expected.ts.');
     return 0;
   }
   if (command !== 'up' && command !== 'down' && command !== 'status') {
@@ -157,7 +158,11 @@ main()
   .catch((err: unknown) => {
     if (err instanceof UsageError) {
       console.error(err.message);
-    } else if (err instanceof MigrationGuardError || err instanceof EnvConfigError) {
+    } else if (
+      err instanceof MigrationGuardError ||
+      err instanceof EnvConfigError ||
+      (err instanceof Error && err.name === 'DatabaseConfigError')
+    ) {
       console.error(`\n${err.message}`);
     } else if (err instanceof Error && err.name === 'SchemaMismatchError') {
       // Lỗi ném từ file migration (được nạp qua jiti nên không so sánh bằng instanceof).

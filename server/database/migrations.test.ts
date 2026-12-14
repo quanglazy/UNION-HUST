@@ -3,8 +3,13 @@
  *
  *   bun run test:db      (cần "bun run db:up" trước)
  *
- * Bộ test XÓA TOÀN BỘ schema public của database kiểm thử nhiều lần. Trước mỗi lần xóa đều kiểm tra:
- * máy chủ cục bộ, current_database() kết thúc bằng "_test" và khác database dev.
+ * Bộ test XÓA TOÀN BỘ schema public của database kiểm thử nhiều lần. Trước mỗi lần xóa đều kiểm tra
+ * trên kết nối thực tế (server/database/testing/testDatabase.ts): current_database() kết thúc "_test",
+ * khác database dev, và socket kết nối tới địa chỉ loopback. Giữ khóa riêng để không chạy chồng
+ * với bộ test xóa dữ liệu khác.
+ *
+ * Từ B1-T3 ứng dụng không còn tự tạo bảng; "schema cũ" được tạo bằng DDL cũ nguyên văn
+ * (server/database/testing/legacySchema.ts) và dữ liệu cũ được ghi bằng đúng câu lệnh SQL cũ.
  * Database dev và production không bao giờ bị kết nối bởi bộ test này
  * (các test lớp bảo vệ dùng địa chỉ không tồn tại để chứng minh bị chặn trước khi kết nối).
  */
@@ -16,6 +21,8 @@ import type pg from 'pg';
 import { loadServerEnv, parseServerEnv } from '../config/env.ts';
 import { createAccountStore, type AccountStore } from '../db.ts';
 import { isSameDatabase, resolveDatabaseTarget, type DatabaseTarget } from './targets.ts';
+import { openDisposableTestDatabase, type DisposableTestDatabase } from './testing/testDatabase.ts';
+import { LEGACY_AUTH_SCHEMA_SQL } from './testing/legacySchema.ts';
 import {
   assertMigrationAllowed,
   connectToTarget,
@@ -35,20 +42,12 @@ const testTarget = resolveDatabaseTarget('test', env);
 const devTarget = resolveDatabaseTarget('dev', env);
 const MIGRATIONS = listMigrationNames();
 
+let testDb: DisposableTestDatabase;
 let client: pg.Client;
 
-async function assertIsDisposableTestDatabase(db: pg.Client): Promise<void> {
-  const res = await db.query<{ db: string }>('SELECT current_database() AS db');
-  const name = res.rows[0].db;
-  assert.ok(name.endsWith('_test'), `Từ chối reset: "${name}" không phải database kiểm thử`);
-  assert.notEqual(name, devTarget.databaseName, 'Từ chối reset: trùng database dev');
-  assert.ok(testTarget.isLocal, 'Từ chối reset: database kiểm thử không ở máy cục bộ');
-}
-
-/** Xóa sạch schema public của database KIỂM THỬ (bảng, index, pgmigrations). */
+/** Xóa sạch schema public của database KIỂM THỬ (bảng, index, pgmigrations) sau khi kiểm tra an toàn. */
 async function resetTestDatabase(): Promise<void> {
-  await assertIsDisposableTestDatabase(client);
-  await client.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await testDb.reset();
 }
 
 function migrateUp(db: pg.Client = client, count?: number) {
@@ -90,15 +89,65 @@ async function snapshotData(): Promise<Record<string, unknown[]>> {
   return result;
 }
 
-/** Tạo bảng bằng ĐÚNG cơ chế cũ của ứng dụng (PostgresAccountStore.init()). */
-async function createLegacyStore(): Promise<AccountStore> {
+/** Tạo bảng bằng ĐÚNG DDL của cơ chế tự tạo bảng cũ (PostgresAccountStore.init() trước B1-T3). */
+async function createLegacySchema(): Promise<void> {
+  await testDb.assertDisposable();
+  await client.query(LEGACY_AUTH_SCHEMA_SQL);
+}
+
+function newStore(): AccountStore {
   const store = createAccountStore({ databaseUrl: testTarget.connectionString });
   assert.equal(store.provider, 'postgresql');
-  await store.init();
   return store;
 }
 
 const FUTURE = () => Date.now() + 60 * 60 * 1000;
+
+/**
+ * Dữ liệu mẫu trên schema CŨ (chưa migrate), ghi bằng đúng các câu lệnh SQL mà phiên bản cũ dùng.
+ * Kết quả tương đương seedSampleData() bên dưới.
+ */
+async function seedLegacyData(): Promise<void> {
+  const now = Date.now();
+  const future = FUTURE();
+  const insertUser = `INSERT INTO users (
+        id, email, password_salt, password_hash,
+        email_verified, profile_completed,
+        full_name, cohort, faculty, courses_json, interests_json, bio, purposes_json, avatar,
+        show_in_discover, show_email_on_profile, allow_challenge_invites,
+        created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, FALSE, FALSE, '', '', '', '[]', '[]', '', '[]', $5, TRUE, FALSE, TRUE, $6, $7)`;
+  await client.query(insertUser, ['u-sample-1', 'mau.mot@sis.hust.edu.vn', 'salt-1', 'hash-1', '/src/assets/images/avatar-1.jpg', now, now]);
+  await client.query(
+    `UPDATE users
+       SET full_name = $1, cohort = $2, faculty = $3,
+           courses_json = $4, interests_json = $5, bio = $6, purposes_json = $7, avatar = $8,
+           updated_at = $9, profile_completed = TRUE
+       WHERE id = $10`,
+    ['Nguyễn Văn Mẫu', 'K67', 'Trường Công nghệ Thông tin và Truyền thông', JSON.stringify(['IT3011', 'IT3080']),
+      JSON.stringify(['AI', 'Bóng đá']), 'Xin chào – dữ liệu mẫu có dấu tiếng Việt.', JSON.stringify(['study_buddy']),
+      '/src/assets/images/avatar-2.jpg', now, 'u-sample-1']
+  );
+  await client.query(
+    `UPDATE users
+       SET show_in_discover = $1, show_email_on_profile = $2, allow_challenge_invites = $3, updated_at = $4
+       WHERE id = $5`,
+    [false, true, false, now, 'u-sample-1']
+  );
+  await client.query('UPDATE users SET email_verified = TRUE, updated_at = $1 WHERE id = $2', [now, 'u-sample-1']);
+  await client.query(insertUser, ['u-sample-2', 'mau.hai@sis.hust.edu.vn', 'salt-2', 'hash-2', '/src/assets/images/avatar-3.jpg', now, now]);
+  const insertSession = 'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1, $2, $3, $4)';
+  await client.query(insertSession, ['session-hash-1', 'u-sample-1', future, now]);
+  await client.query(insertSession, ['session-hash-2', 'u-sample-2', future, now]);
+  const insertToken =
+    'INSERT INTO auth_tokens (token_hash, user_id, purpose, expires_at, used_at, created_at) VALUES ($1, $2, $3, $4, NULL, $5)';
+  await client.query(insertToken, ['token-hash-verify', 'u-sample-2', 'email_verification', future, now]);
+  await client.query(insertToken, ['token-hash-reset', 'u-sample-1', 'password_reset', future, now]);
+  await client.query(
+    `INSERT INTO auth_rate_limits (limit_key, attempts, window_start, blocked_until) VALUES ($1, 1, $2, 0)`,
+    ['login:203.0.113.7', now]
+  );
+}
 
 /** Dữ liệu mẫu ghi qua chính các hàm nghiệp vụ hiện có. */
 async function seedSampleData(store: AccountStore): Promise<void> {
@@ -153,14 +202,14 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     assert.ok(testTarget.databaseName.endsWith('_test'));
     assert.ok(!isSameDatabase(testTarget, devTarget), 'database test phải khác database dev');
     assert.ok(testTarget.isLocal, 'bộ test chỉ chạy với database kiểm thử cục bộ');
-    client = await connectToTarget(testTarget);
-    await assertIsDisposableTestDatabase(client);
+    testDb = await openDisposableTestDatabase();
+    client = testDb.client;
   });
 
   after(async () => {
-    if (client) {
+    if (testDb) {
       await resetTestDatabase();
-      await client.end();
+      await testDb.release();
     }
   });
 
@@ -205,8 +254,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     const fromMigration = await inspectSchema(client, AUTH_TABLES);
 
     await resetTestDatabase();
-    const store = await createLegacyStore();
-    await store.close();
+    await createLegacySchema();
     const fromLegacy = await inspectSchema(client, AUTH_TABLES);
 
     assert.deepEqual(fromMigration, fromLegacy);
@@ -216,7 +264,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
   test('chạy up nhiều lần: không tạo trùng bảng, migration hay dữ liệu', async () => {
     await resetTestDatabase();
     await migrateUp();
-    const store = createAccountStore({ databaseUrl: testTarget.connectionString });
+    const store = newStore();
     await seedSampleData(store);
     await store.close();
     const before = await snapshotData();
@@ -354,7 +402,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
   test('rollback từng bước và migrate lại', async () => {
     await resetTestDatabase();
     await migrateUp();
-    const store = createAccountStore({ databaseUrl: testTarget.connectionString });
+    const store = newStore();
     await seedSampleData(store);
     await store.close();
     const before = await snapshotData();
@@ -390,8 +438,8 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
 
   test('tiếp nhận schema cũ tương thích: không đổi cấu trúc, bảo toàn dữ liệu', async () => {
     await resetTestDatabase();
-    const store = await createLegacyStore();
-    await seedSampleData(store);
+    await createLegacySchema();
+    await seedLegacyData();
     const before = await snapshotData();
     const statusBefore = await getMigrationStatus(client);
     assert.equal(statusBefore.migrationsTableExists, false, 'status phải chỉ đọc');
@@ -402,6 +450,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     assert.deepEqual((await getMigrationStatus(client)).schemaDifferences, []);
 
     // Mã nghiệp vụ hiện có vẫn đọc/ghi bình thường trên schema đã tiếp nhận.
+    const store = newStore();
     const account = await store.findUserByEmail('mau.mot@sis.hust.edu.vn');
     assert.ok(account);
     assert.equal(account.profile.fullName, 'Nguyễn Văn Mẫu');
@@ -419,10 +468,8 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     });
     assert.equal(await store.consumeAuthToken('email_verification', 'token-hash-verify'), null);
 
-    // Cơ chế tự tạo bảng cũ (vẫn còn tới T3) chạy lại trên schema đã migrate: không đổi gì.
-    const again = createAccountStore({ databaseUrl: testTarget.connectionString });
-    await again.init();
-    await again.close();
+    // DDL cũ (phiên bản trước T3 nếu còn chạy ở đâu đó) chạy lại trên schema đã migrate: không đổi gì.
+    await createLegacySchema();
     await store.close();
     assert.deepEqual((await getMigrationStatus(client)).schemaDifferences, []);
   });
@@ -503,9 +550,8 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     for (const c of INCOMPATIBLE_CASES) {
       await t.test(c.name, async () => {
         await resetTestDatabase();
-        const store = await createLegacyStore();
-        await seedSampleData(store);
-        await store.close();
+        await createLegacySchema();
+        await seedLegacyData();
         await client.query(c.sql);
         const dataBefore = await snapshotData();
         const schemaBefore = await inspectSchema(client, AUTH_TABLES);
@@ -605,8 +651,10 @@ describe('Lớp bảo vệ migration (không kết nối database)', () => {
     const unreachable = 'postgresql://union:x@127.0.0.1:1/union_hust_dev';
     const run = (args: string[], extraEnv: NodeJS.ProcessEnv) => {
       const childEnv: NodeJS.ProcessEnv = { ...process.env };
+      // Đặt rỗng (thay vì xóa) để giá trị trong file .env cục bộ không được nạp vào tiến trình con:
+      // dotenv không ghi đè biến đã tồn tại, và giá trị rỗng được coi là "chưa đặt".
       for (const key of ['APP_ENV', 'NODE_ENV', 'VERCEL', 'VERCEL_ENV', 'DATABASE_URL', 'TEST_DATABASE_URL']) {
-        delete childEnv[key];
+        childEnv[key] = '';
       }
       return spawnSync(process.execPath, ['scripts/db-migrate.ts', ...args], {
         cwd: PROJECT_ROOT,

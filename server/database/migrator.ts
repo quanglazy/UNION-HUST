@@ -21,7 +21,7 @@ import type { ServerEnv } from '../config/env.ts';
 import {
   isSameDatabase,
   resolveDatabaseTarget,
-  sslOptionsFor,
+  pgConfigFor,
   type DatabaseTarget,
 } from './targets.ts';
 import { diffSchema, inspectSchema, listExistingTables, type Queryable } from './schemaCheck.ts';
@@ -111,8 +111,7 @@ export function assertMigrationAllowed(input: {
 /** Mở kết nối tới target và xác nhận đúng database. Người gọi chịu trách nhiệm client.end(). */
 export async function connectToTarget(target: DatabaseTarget): Promise<pg.Client> {
   const client = new pg.Client({
-    connectionString: target.connectionString,
-    ssl: sslOptionsFor(target),
+    ...pgConfigFor(target),
     connectionTimeoutMillis: 5000,
     application_name: 'union-hust-migrate',
   });
@@ -251,6 +250,7 @@ export function createMigrationFile(name: string, now: Date = new Date()): strin
  * Migration: ${name}
  * Mô tả thay đổi, lý do, và ảnh hưởng tới dữ liệu hiện có.
  * Nhớ cập nhật server/database/schema/expected.ts nếu thay đổi các bảng được theo dõi.
+ * Nhớ thêm tên migration này vào server/database/migrationManifest.ts (ứng dụng kiểm tra danh sách đó khi khởi động).
  */
 import type { MigrationBuilder } from 'node-pg-migrate';
 

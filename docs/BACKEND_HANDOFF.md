@@ -27,7 +27,7 @@ Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpReque
 
 | Lớp lưu trữ | Dữ liệu đang lưu | Hành động khi lên Production |
 |---|---|---|
-| **Backend thật (`SQLite` / `PostgreSQL`)** | `users`, `sessions`, `verification_tokens`, `password_reset_tokens` | Giữ nguyên & mở rộng sang PostgreSQL production |
+| **Backend thật (`PostgreSQL`)** | `users`, `sessions`, `auth_tokens` (token xác minh email và token đặt lại mật khẩu, phân biệt bằng cột `purpose`), `auth_rate_limits` | Giữ nguyên & mở rộng sang PostgreSQL production |
 | **`localStorage`** | `union_hust_demo_friendship_v1` (toàn bộ snapshot Demo A ↔ B gồm cả quyết định kết nối 3 phút và thông báo Demo), `union_hust_onboarding_draft_<userId>`, `union-hust:quickstart-dismissed:<userId>`, `union_hust_gallery_privacy_v1` | Giữ Demo snapshot riêng cho môi trường QA/Demo; chuyển `showGalleryOnPublicProfile` lên DB `users.privacy` |
 | **`IndexedDB`** (`src/utils/profileGalleryStorage.ts`) | Ảnh đại diện tải lên cục bộ & thư viện tối đa 8 ảnh phụ | Thay bằng Object Storage (S3/R2/Supabase Storage) + metadata lưu trong DB |
 | **RAM (React state trong `src/App.tsx`)** | Tài khoản thật: `standardFriendshipState`, `standardRealtimeState`, `standardMessagingState`, `standardFeedPosts`, `standardAppNotifications`, `hiddenSuggestionIds` | Thay toàn bộ bằng API REST + WebSocket/Realtime sync |
@@ -86,7 +86,7 @@ Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpReque
 
 ## 4. Các bảng Cơ sở dữ liệu đề xuất (PostgreSQL)
 1. `users` *(đã có)* — bổ sung `show_gallery_public BOOLEAN DEFAULT true`.
-2. `sessions`, `email_verification_tokens`, `password_reset_tokens` *(đã có)*.
+2. `sessions`, `auth_tokens` (một bảng cho cả token xác minh email và đặt lại mật khẩu, phân biệt bằng cột `purpose`: `email_verification` / `password_reset`), `auth_rate_limits` *(đã có)*.
 3. `user_photos` (`id`, `user_id FK`, `storage_key`, `url`, `mime_type`, `size_bytes`, `caption`, `sort_order`, `created_at`).
 4. `hidden_suggestions` (`viewer_id FK`, `hidden_user_id FK`, `created_at`, PK `(viewer_id, hidden_user_id)`).
 5. `friend_requests` (`id`, `sender_id FK`, `receiver_id FK`, `status`, `created_at`, `updated_at`).

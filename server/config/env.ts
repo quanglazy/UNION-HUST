@@ -5,10 +5,10 @@ import dotenv from 'dotenv';
 /**
  * Cấu hình biến môi trường phía server (B1-T1).
  *
- * Nguyên tắc giai đoạn chuyển tiếp:
+ * Nguyên tắc:
  * - Chỉ đọc và KIỂM TRA, không làm thay đổi hành vi runtime hiện có.
- * - DATABASE_URL vẫn tùy chọn: để trống thì ứng dụng dùng SQLite cục bộ như trước.
- *   (Từ B1-T3, PostgreSQL trở thành bắt buộc.)
+ * - Từ B1-T3 ứng dụng chỉ dùng PostgreSQL: thiếu DATABASE_URL thì server/db.ts báo lỗi khi khởi tạo
+ *   (ở đây không coi là lỗi – production chỉ cảnh báo – để công cụ db:* vẫn chạy được).
  * - Lỗi (error) chỉ phát sinh khi một biến được đặt nhưng SAI định dạng.
  *   Thiếu sót cấu hình ở production chỉ là cảnh báo (warning) để không chặn deploy hiện tại.
  */
@@ -29,7 +29,10 @@ export interface ServerEnv {
   appUrl: string | null;
   databaseUrl: string | null;
   testDatabaseUrl: string | null;
-  sqliteDbPath: string | null;
+  /** Chứng chỉ CA (PEM) cho PostgreSQL ở xa, khi nhà cung cấp yêu cầu. */
+  databaseSslCa: string | null;
+  /** Đường dẫn file chứng chỉ CA (PEM) – thay thế cho DATABASE_SSL_CA. */
+  databaseSslCaFile: string | null;
   resendApiKey: string | null;
   emailFrom: string | null;
 }
@@ -147,6 +150,8 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
   const database = parsePostgresUrl(raw, 'DATABASE_URL', problems);
   const testDatabase = parsePostgresUrl(raw, 'TEST_DATABASE_URL', problems);
   const sqliteDbPath = read(raw, 'SQLITE_DB_PATH');
+  const databaseSslCa = read(raw, 'DATABASE_SSL_CA');
+  const databaseSslCaFile = read(raw, 'DATABASE_SSL_CA_FILE');
   const resendApiKey = read(raw, 'RESEND_API_KEY');
   const emailFrom = read(raw, 'EMAIL_FROM');
 
@@ -161,6 +166,10 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
     }
   }
 
+  if (databaseSslCa && databaseSslCaFile) {
+    problems.push('Chỉ đặt một trong hai biến DATABASE_SSL_CA hoặc DATABASE_SSL_CA_FILE.');
+  }
+
   if (isProduction && testDatabase) {
     problems.push('Không được đặt TEST_DATABASE_URL trên môi trường production.');
   }
@@ -171,10 +180,16 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
     );
   }
 
+  if (sqliteDbPath) {
+    warnings.push(
+      'SQLITE_DB_PATH không còn được sử dụng (từ B1-T3 ứng dụng chỉ dùng PostgreSQL). Có thể xóa biến này.'
+    );
+  }
+
   if (isProduction) {
     if (!database) {
       warnings.push(
-        'Production chưa cấu hình DATABASE_URL (PostgreSQL). Tài khoản sẽ không được lưu bền vững.'
+        'Production chưa cấu hình DATABASE_URL (PostgreSQL): ứng dụng sẽ không khởi động được.'
       );
     }
     if (!appUrl) {
@@ -186,9 +201,6 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
       warnings.push(
         'Production chưa cấu hình RESEND_API_KEY: chưa thể gửi email xác minh và đặt lại mật khẩu.'
       );
-    }
-    if (sqliteDbPath) {
-      warnings.push('SQLITE_DB_PATH không nên dùng trên production.');
     }
   }
 
@@ -204,7 +216,8 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
       appUrl,
       databaseUrl: database?.value ?? null,
       testDatabaseUrl: testDatabase?.value ?? null,
-      sqliteDbPath,
+      databaseSslCa,
+      databaseSslCaFile,
       resendApiKey,
       emailFrom,
     },

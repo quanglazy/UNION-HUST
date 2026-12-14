@@ -1,14 +1,14 @@
 # Tài liệu kỹ thuật Database – UNION HUST
 
-> Phạm vi: B1-T2 (PostgreSQL Migration Foundation). Cập nhật tài liệu này cùng commit với mỗi migration mới.
+> Phạm vi: B1-T2 (PostgreSQL Migration Foundation) + B1-T3 (PostgreSQL-only Backend). Cập nhật tài liệu này cùng commit với mỗi migration mới.
 
-## 1. Trạng thái hiện tại (giai đoạn chuyển tiếp)
+## 1. Trạng thái hiện tại
 
 | Thành phần | Trạng thái |
 |---|---|
-| Ứng dụng web (API Express) | **Vẫn dùng SQLite** khi `DATABASE_URL` để trống. Chuyển sang PostgreSQL ở **B1-T3**. |
+| Ứng dụng web (API Express) | **Chỉ dùng PostgreSQL** (từ B1-T3). SQLite đã bị loại khỏi runtime. Thiếu `DATABASE_URL` ⇒ báo lỗi rõ ràng và không khởi động (không fallback). |
 | Schema PostgreSQL | Quản lý bằng **migration** (`node-pg-migrate` 9.0.1) trong `server/database/migrations/`. |
-| Cơ chế tự tạo bảng cũ | `PostgresAccountStore.init()` trong `server/db.ts` (dùng `CREATE TABLE IF NOT EXISTS`) **vẫn còn tới T3**. Trên database đã migrate, nó không thay đổi gì. |
+| Cơ chế tự tạo bảng cũ | **Đã loại bỏ ở B1-T3.** Ứng dụng không bao giờ tạo/sửa schema khi chạy; chỉ **kiểm tra** trạng thái migration lúc khởi tạo (mục 9). |
 | PostgreSQL cục bộ | Docker, `postgres:17-alpine`, chỉ mở cổng `127.0.0.1:5432`. |
 | Production | **Chưa kết nối, chưa migrate.** Công cụ migration từ chối mọi lệnh khi môi trường là production. |
 
@@ -20,7 +20,7 @@ Chỉ 4 bảng tài khoản tồn tại. Bạn bè, tin nhắn, thông báo, th�
 |---|---|---|
 | `union_hust_dev` | Phát triển cục bộ | `DATABASE_URL`; nếu trống thì dựng từ `POSTGRES_USER/PASSWORD/DB/PORT` (Docker). |
 | `union_hust_test` | Kiểm thử tự động, **được phép xóa sạch** | `TEST_DATABASE_URL`; nếu trống thì `union_hust_test` trên Docker. Bắt buộc tên kết thúc `_test`, khác database dev, cấm ở production. |
-| Production | Chưa dùng trong B1-T2 | Sẽ có quy trình riêng được phê duyệt. |
+| Production | Chưa dùng (B1-T2, B1-T3) | Sẽ có quy trình riêng được phê duyệt. |
 
 Database `union_hust_test` được tạo tự động lần đầu khởi tạo volume Docker (`docker/postgres/init/01-create-test-db.sql`).
 
@@ -157,7 +157,9 @@ Chạy bằng `bun run <lệnh>` (hoặc `npm run <lệnh>`). Tham số thêm đ
 | `db:migrate:status` | Liệt kê migration đã/chưa chạy, phát hiện bảng do cơ chế cũ tạo, so schema thực tế với schema mong đợi (`server/database/schema/expected.ts`). **Chỉ đọc.** Thoát mã 0 khi đã cập nhật và khớp. |
 | `db:migrate:down -- --target=test` | Lùi 1 migration trên database kiểm thử. Thêm `--count=N` hoặc `--all`. |
 | `db:migrate:create -- <ten-migration>` | Tạo file migration mới từ mẫu (không kết nối database). |
-| `test:db` | Bộ kiểm thử migration (cần `db:up`). **Xóa sạch database kiểm thử.** |
+| `test` | Chạy `test:unit` rồi `test:db`. |
+| `test:unit` | Kiểm thử đơn vị (không cần database). |
+| `test:db` | Kiểm thử migration, runtime PostgreSQL và E2E xác thực (cần `db:up`). Chạy **tuần tự** (`--test-concurrency=1`). **Xóa sạch database kiểm thử.** |
 
 Tùy chọn: `--target=dev|test`, `--count=N`, `--all`, `--allow-remote --confirm-database=<tên>`, `--allow-destructive`.
 
@@ -170,17 +172,17 @@ Kiểm tra **trước khi mở kết nối** (`server/database/migrator.ts`):
 3. Target `test` ⇒ tên phải kết thúc `_test` và khác database dev.
 4. `down` ⇒ chỉ trên database `_test`; database khác cần `--allow-destructive` (không bao giờ ở production).
 
-Sau khi kết nối: kiểm tra `current_database()` đúng tên đã duyệt. Bộ kiểm thử còn kiểm tra lại tên `_test` trước **mỗi** lần xóa schema.
+Sau khi kết nối: kiểm tra `current_database()` đúng tên đã duyệt. Bộ kiểm thử (`server/database/testing/testDatabase.ts`) còn kiểm tra lại trước **mỗi** lần xóa schema: tên thực tế kết thúc `_test`, khác database dev, địa chỉ máy chủ thực tế của socket là loopback; đồng thời giữ advisory lock để hai bộ kiểm thử không xóa dữ liệu của nhau.
 
 ## 7. Quy tắc khi viết migration mới
 
 1. **Không sửa** migration đã chạy ở bất kỳ môi trường nào; muốn thay đổi thì tạo migration mới.
 2. Luôn viết `down`; nếu `down` làm mất dữ liệu, ghi rõ trong chú thích đầu file.
 3. Không dùng `IF NOT EXISTS` / `IF EXISTS` để che giấu trạng thái không mong đợi.
-4. Cập nhật `server/database/schema/expected.ts` và mục 3–4 của tài liệu này trong cùng commit.
+4. Cập nhật `server/database/schema/expected.ts`, **thêm tên migration vào `server/database/migrationManifest.ts`** (ứng dụng dùng danh sách này để kiểm tra lúc khởi động; kiểm thử sẽ báo lỗi nếu thiếu) và mục 3–4 của tài liệu này trong cùng commit.
 5. Thêm kiểm thử vào `server/database/migrations.test.ts` (up, down, up lại, ràng buộc).
 6. Thay đổi trên bảng lớn ở production (index lớn, đổi kiểu cột) cần kế hoạch riêng (ví dụ tạo index không khóa bảng) – sẽ quy định khi có quy trình production.
-7. Lưu ý Tailwind CSS v4 quét **mọi** file không bị `.gitignore` để tìm tên lớp: tránh định danh/chữ tiếng Anh đứng riêng trùng tên lớp tiện ích Tailwind trong mã ngoài giao diện; sau mỗi thay đổi kiểm tra bản build CSS không đổi.
+7. Từ B1-T3, Tailwind CSS chỉ quét `src/` và `index.html` (`src/index.css`), nên mã backend không còn ảnh hưởng tới CSS. Vẫn nên kiểm tra bản build CSS không đổi sau thay đổi lớn.
 
 ## 8. Sao lưu cục bộ
 
@@ -192,3 +194,30 @@ docker exec -i union-hust-postgres pg_restore -U union -d <database_trong> < bac
 ```
 
 Sao lưu/khôi phục production sẽ được quy định cùng quy trình migrate production.
+
+## 9. Ứng dụng kết nối PostgreSQL như thế nào (B1-T3)
+
+- `server/db.ts` – `PostgresAccountStore`: một connection pool (`pg.Pool`, tối đa 5 kết nối mỗi tiến trình), giữ nguyên interface `AccountStore` và mọi hợp đồng API.
+- **Kiểm tra khi khởi tạo** (`server/database/readiness.ts`), chạy **một lần mỗi tiến trình**, không lặp lại theo từng request. Ứng dụng từ chối hoạt động khi:
+  - không có bảng `pgmigrations` (database chưa migrate);
+  - còn migration chưa chạy;
+  - database có migration mà mã nguồn không biết (mã nguồn cũ hơn database);
+  - schema thực tế khác schema mong đợi (thiếu/thừa cột, index, ràng buộc…).
+  Cách khắc phục: `bun run db:migrate`. Ứng dụng **không tự migrate** khi khởi động.
+- Lỗi database trả về API dưới dạng thông báo chung (503 "Hệ thống dữ liệu UNION HUST tạm thời không khả dụng…" hoặc 500 như cũ). Chi tiết chỉ ghi log máy chủ, không kèm mật khẩu/chuỗi kết nối hay `detail` của PostgreSQL.
+- Vercel (`api/index.ts`): khởi tạo thất bại không bị ghi nhớ – request sau sẽ thử lại.
+
+### 9.1. TLS khi kết nối PostgreSQL ở xa (`server/database/connection.ts`)
+
+- `localhost` / `127.0.0.1` / `::1`: không TLS (Docker cục bộ).
+- Máy chủ khác: **luôn TLS và luôn xác thực chứng chỉ** (`rejectUnauthorized: true`). Không có cách tắt.
+- Chuỗi kết nối có `sslmode=disable|allow|no-verify`, `ssl=false`, `sslmode` lạ, hoặc `sslcert`/`sslkey` ⇒ bị từ chối với thông báo rõ ràng. Mọi tham số `ssl*` trong URL được gỡ bỏ trước khi đưa vào `pg` (vì `pg` ưu tiên tham số trong URL hơn cấu hình).
+- CA riêng khi nhà cung cấp yêu cầu (chọn một): `DATABASE_SSL_CA` (nội dung PEM), `DATABASE_SSL_CA_FILE` (đường dẫn file), hoặc `sslrootcert=<file>` trong URL. Không có ⇒ dùng kho CA hệ thống của Node.
+- Cùng chính sách được dùng cho công cụ migration (`pgConfigFor` trong `server/database/targets.ts`).
+
+### 9.2. Thay đổi hành vi nội bộ trong B1-T3 (không đổi nghiệp vụ)
+
+- Băm mật khẩu: `scrypt` bất đồng bộ (không chặn tiến trình), **cùng tham số** (64 byte, N=16384, r=8, p=1) ⇒ mật khẩu cũ vẫn đăng nhập được.
+- Giới hạn tần suất: một câu lệnh `INSERT … ON CONFLICT DO UPDATE` nguyên tử. Ngưỡng, cửa sổ thời gian và thời gian khóa giữ nguyên; cách cũ (đọc rồi ghi) cho phép vượt ngưỡng khi có nhiều request đồng thời.
+- Đăng ký trùng email đồng thời: ràng buộc `users_email_key` quyết định; request thua nhận đúng phản hồi 409 như trước.
+- Tạo token xác minh/đặt lại mật khẩu: khóa dòng người dùng trong giao dịch ⇒ luôn chỉ còn 1 token chưa dùng cho mỗi mục đích; dùng token là một câu `UPDATE … RETURNING` ⇒ mỗi token chỉ dùng được một lần.

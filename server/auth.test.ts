@@ -1,12 +1,17 @@
+/**
+ * Auth E2E – chạy trên PostgreSQL (database kiểm thử dùng riêng) từ B1-T3.
+ * Kịch bản và tiêu chí giữ nguyên như bản SQLite trước đây; chỉ thay nơi lưu trữ:
+ * database kiểm thử được kiểm tra an toàn, xóa sạch và migrate trước khi chạy
+ * (server/database/testing/testDatabase.ts). Cần "bun run db:up".
+ */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp, hashToken, SESSION_COOKIE_NAME } from './createApp.ts';
 import { createAccountStore } from './db.ts';
+import { runMigrations, silentLogger } from './database/migrator.ts';
+import { openDisposableTestDatabase } from './database/testing/testDatabase.ts';
 
 function extractSessionCookie(res: Response): string | null {
   const setCookie = res.headers.get('set-cookie');
@@ -42,12 +47,14 @@ async function jsonRequest(
 }
 
 test('UNION HUST Account System end-to-end persistence, security, ownership, rate limiting, and reset flow', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'union-hust-auth-'));
-  const sqlitePath = path.join(tmpDir, 'test.sqlite');
+  const testDb = await openDisposableTestDatabase();
+  await testDb.reset();
+  await runMigrations(testDb.client, { direction: 'up', logger: silentLogger });
+  const databaseUrl = testDb.target.connectionString;
   const prevResend = process.env.RESEND_API_KEY;
   delete process.env.RESEND_API_KEY;
 
-  const store = createAccountStore({ sqlitePath });
+  const store = createAccountStore({ databaseUrl });
   const { app } = await createApp({ store });
   const server = await new Promise<import('node:http').Server>((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -56,10 +63,10 @@ test('UNION HUST Account System end-to-end persistence, security, ownership, rat
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Capabilities honestly reports SQLite and unconfigured email service
+    // 1. Capabilities honestly reports PostgreSQL and unconfigured email service
     const cap = await jsonRequest(baseUrl, 'GET', '/api/auth/capabilities');
     assert.equal(cap.status, 200);
-    assert.equal(cap.data.databaseProvider, 'sqlite');
+    assert.equal(cap.data.databaseProvider, 'postgresql');
     assert.equal(cap.data.emailServiceConfigured, false);
 
     // 2. Reject non-HUST email and weak password on register
@@ -97,7 +104,7 @@ test('UNION HUST Account System end-to-end persistence, security, ownership, rat
     const cookieA = regA.cookie;
     const userAId = regA.data.user.id as string;
 
-    // Verify password is NEVER stored in plaintext in SQLite
+    // Verify password is NEVER stored in plaintext in PostgreSQL
     const rawUserA = await store.findUserByEmail('an.20240001@sis.hust.edu.vn');
     assert.ok(rawUserA);
     assert.notEqual(rawUserA.passwordHash, 'UnionPass2026');
@@ -178,8 +185,8 @@ test('UNION HUST Account System end-to-end persistence, security, ownership, rat
     assert.equal(privacyA.data.user.privacy.showEmailOnProfile, true);
     assert.equal(privacyA.data.user.privacy.allowChallengeInvites, false);
 
-    // Verify true DB persistence by opening a second store instance on the same SQLite file
-    const reopenedStore = createAccountStore({ sqlitePath });
+    // Verify true DB persistence by opening a second store instance (new connection pool) on the same database
+    const reopenedStore = createAccountStore({ databaseUrl });
     await reopenedStore.init();
     const persistedA = await reopenedStore.findUserById(userAId);
     assert.ok(persistedA);
@@ -397,7 +404,7 @@ test('UNION HUST Account System end-to-end persistence, security, ownership, rat
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await store.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await testDb.release();
     if (prevResend !== undefined) {
       process.env.RESEND_API_KEY = prevResend;
     }

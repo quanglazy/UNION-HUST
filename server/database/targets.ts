@@ -1,13 +1,15 @@
 /**
  * Xác định database đích (dev / test) cho các công cụ dòng lệnh: db-check, db-migrate.
  *
- * - dev : DATABASE_URL; nếu để trống (giai đoạn chuyển tiếp, ứng dụng vẫn dùng SQLite tới B1-T3)
+ * - dev : DATABASE_URL; nếu để trống (ứng dụng sẽ báo lỗi, nhưng công cụ dòng lệnh vẫn chạy được)
  *         thì dựng từ POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB / POSTGRES_PORT của Docker cục bộ.
  * - test: TEST_DATABASE_URL; nếu để trống thì dùng union_hust_test trên cùng máy chủ Docker.
  *
  * Module này KHÔNG mở kết nối. Ứng dụng web không dùng module này.
  */
+import type { ConnectionOptions } from 'node:tls';
 import type { ServerEnv } from '../config/env.ts';
+import { caSourceFromEnv, resolvePostgresConnection } from './connection.ts';
 
 export type DatabaseTargetName = 'dev' | 'test';
 
@@ -80,7 +82,7 @@ export function resolveDatabaseTarget(
     return describe(
       'dev',
       'Database chính (Docker cục bộ)',
-      'POSTGRES_* (DATABASE_URL đang để trống – ứng dụng vẫn dùng SQLite tới B1-T3)',
+      'POSTGRES_* (DATABASE_URL đang để trống – ứng dụng web cần DATABASE_URL để khởi động)',
       dockerConnectionString(rawValue(raw, 'POSTGRES_DB') ?? DEFAULT_DEV_DATABASE, raw)
     );
   }
@@ -107,8 +109,13 @@ export function isSameDatabase(a: DatabaseTarget, b: DatabaseTarget): boolean {
 }
 
 /**
- * Cấu hình TLS: Docker cục bộ không dùng TLS; máy chủ ở xa bắt buộc TLS có xác thực chứng chỉ.
+ * Cấu hình kết nối pg cho target: dùng chung chính sách TLS với ứng dụng
+ * (cục bộ: không TLS; ở xa: bắt buộc xác thực chứng chỉ, hỗ trợ CA riêng).
  */
-export function sslOptionsFor(target: DatabaseTarget): false | { rejectUnauthorized: true } {
-  return target.isLocal ? false : { rejectUnauthorized: true };
+export function pgConfigFor(
+  target: DatabaseTarget,
+  raw: NodeJS.ProcessEnv = process.env
+): { connectionString: string; ssl: false | ConnectionOptions } {
+  const resolved = resolvePostgresConnection(target.connectionString, caSourceFromEnv(raw));
+  return { connectionString: resolved.connectionString, ssl: resolved.ssl };
 }
