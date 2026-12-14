@@ -6,4 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
-data/
+# Chỉ bỏ qua thư mục database SQLite cục bộ ở gốc dự án.
+# KHÔNG dùng "data/" vì mẫu đó khớp cả src/data/ (chứa mockData.ts).
+/data/

@@ -1,0 +1,12 @@
+# Thống nhất line ending LF cho toàn bộ file văn bản (kể cả khi core.autocrlf=true trên Windows).
+* text=auto eol=lf
+
+# File nhị phân: không chuyển đổi line ending, không diff dạng văn bản.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.sqlite binary

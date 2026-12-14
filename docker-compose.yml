@@ -1,0 +1,33 @@
+# UNION HUST – PostgreSQL cho môi trường phát triển cục bộ.
+# Khởi động:  bun run db:up      (chờ tới khi dịch vụ PostgreSQL sẵn sàng)
+# Dừng:       bun run db:down    (giữ nguyên dữ liệu trong volume union_hust_pgdata)
+# Biến POSTGRES_* được đọc tự động từ file .env ở thư mục gốc (xem .env.example).
+# Chỉ dùng cho máy phát triển – KHÔNG dùng cấu hình/mật khẩu mặc định này cho production.
+name: union-hust
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: union-hust-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-union}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-union_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-union_hust_dev}
+    ports:
+      # Chỉ mở trên localhost, không lộ ra mạng LAN.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - union_hust_pgdata:/var/lib/postgresql/data
+      # Script khởi tạo chỉ chạy MỘT LẦN khi volume còn trống (tạo database test).
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  union_hust_pgdata:
+    name: union_hust_pgdata

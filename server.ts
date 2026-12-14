@@ -1,12 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
+import { EnvConfigError, loadServerEnv } from './server/config/env.ts';
 import { createApp } from './server/createApp.ts';
 
-const PORT = Number(process.env.PORT || 3000);
-const IS_PROD = process.env.NODE_ENV === 'production';
-
 async function startServer() {
+  // Nạp .env và kiểm tra cấu hình TRƯỚC khi khởi tạo app/database.
+  const { env, warnings } = loadServerEnv();
+  for (const warning of warnings) {
+    console.warn(`[env] Cảnh báo: ${warning}`);
+  }
+
+  const PORT = env.port;
+  const IS_PROD = process.env.NODE_ENV === 'production';
+
   const { app } = await createApp();
 
   if (!IS_PROD) {
@@ -35,6 +42,11 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  if (err instanceof EnvConfigError) {
+    console.error(`[env] ${err.message}`);
+    console.error('[env] Kiểm tra lại file .env (tham khảo .env.example).');
+  } else {
+    console.error('Failed to start server:', err);
+  }
   process.exit(1);
 });
