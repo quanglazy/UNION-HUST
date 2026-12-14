@@ -1,0 +1,249 @@
+import {
+  AccountPrivacySettings,
+  AuthCapabilities,
+  AuthUser,
+} from '../types/union';
+
+export class ApiError extends Error {
+  status: number;
+  field?: string;
+  emailServiceConfigured?: boolean;
+
+  constructor(
+    message: string,
+    status: number,
+    field?: string,
+    emailServiceConfigured?: boolean
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.field = field;
+    this.emailServiceConfigured = emailServiceConfigured;
+  }
+}
+
+export const SESSION_EXPIRED_EVENT = 'union:session-expired';
+
+const PUBLIC_AUTH_ENDPOINTS = [
+  '/api/auth/login',
+  '/api/auth/register',
+  '/api/auth/me',
+  '/api/auth/capabilities',
+  '/api/auth/forgot-password',
+  '/api/auth/reset-password',
+  '/api/auth/verify-email',
+];
+
+async function apiRequest<T>(
+  url: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      credentials: 'include',
+      headers: {
+        ...headers,
+        ...(options.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch {
+    throw new ApiError(
+      'Không thể kết nối tới máy chủ. Vui lòng kiểm tra kết nối Internet và thử lại.',
+      0
+    );
+  }
+
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+
+  if (!response.ok) {
+    if (
+      response.status === 401 &&
+      typeof window !== 'undefined' &&
+      !PUBLIC_AUTH_ENDPOINTS.some((endpoint) => url.startsWith(endpoint))
+    ) {
+      window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+    }
+    const msg =
+      typeof data.error === 'string'
+        ? data.error
+        : response.status === 401
+          ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.'
+          : 'Đã xảy ra lỗi kết nối. Vui lòng thử lại.';
+    const field = typeof data.field === 'string' ? data.field : undefined;
+    const emailServiceConfigured =
+      typeof data.emailServiceConfigured === 'boolean'
+        ? data.emailServiceConfigured
+        : undefined;
+    throw new ApiError(msg, response.status, field, emailServiceConfigured);
+  }
+
+  return data as T;
+}
+
+export async function fetchAuthCapabilities(): Promise<AuthCapabilities> {
+  return apiRequest<AuthCapabilities>('/api/auth/capabilities', {
+    method: 'GET',
+  });
+}
+
+export async function fetchAuthSession(): Promise<{
+  authenticated: boolean;
+  user: AuthUser | null;
+  emailServiceConfigured?: boolean;
+  databaseProvider?: 'postgresql' | 'sqlite';
+}> {
+  return apiRequest('/api/auth/me', { method: 'GET' });
+}
+
+export async function loginWithUnionCredentials(
+  email: string,
+  password: string
+): Promise<AuthUser> {
+  const res = await apiRequest<{ user: AuthUser }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+  return res.user;
+}
+
+export async function registerUnionAccount(
+  email: string,
+  password: string,
+  confirmPassword: string
+): Promise<{
+  user: AuthUser;
+  verificationEmailSent: boolean;
+  emailServiceConfigured: boolean;
+}> {
+  return apiRequest('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ email, password, confirmPassword }),
+  });
+}
+
+export async function logoutSession(): Promise<void> {
+  await apiRequest('/api/auth/logout', { method: 'POST' });
+}
+
+export async function changeAccountPassword(payload: {
+  currentPassword: string;
+  newPassword: string;
+  confirmNewPassword: string;
+}): Promise<{ ok: boolean; message: string }> {
+  return apiRequest('/api/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function requestPasswordReset(
+  email: string
+): Promise<{ ok: boolean; message: string }> {
+  return apiRequest('/api/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function submitResetPassword(payload: {
+  token: string;
+  newPassword: string;
+  confirmNewPassword: string;
+}): Promise<{ ok: boolean; message: string }> {
+  return apiRequest('/api/auth/reset-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function verifyEmailToken(
+  token: string
+): Promise<{ ok: boolean; user: AuthUser | null }> {
+  return apiRequest('/api/auth/verify-email', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  });
+}
+
+export async function resendVerificationEmail(): Promise<{
+  ok: boolean;
+  message: string;
+}> {
+  return apiRequest('/api/auth/verify-email/resend', { method: 'POST' });
+}
+
+export async function updatePrivacySettings(
+  privacy: AccountPrivacySettings
+): Promise<{ user: AuthUser; message: string }> {
+  return apiRequest('/api/account/privacy', {
+    method: 'PATCH',
+    body: JSON.stringify(privacy),
+  });
+}
+
+export async function submitCompleteProfile(payload: {
+  fullName: string;
+  avatar: string;
+  cohort: string;
+  faculty: string;
+  courses: string[];
+  interests: string[];
+  purposes: string[];
+  bio: string;
+}): Promise<AuthUser> {
+  const res = await apiRequest<{ user: AuthUser }>('/api/profile/complete', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.user;
+}
+
+export async function updateServerProfile(payload: {
+  fullName: string;
+  avatar?: string;
+  cohort: string;
+  faculty: string;
+  courses: string[];
+  interests: string[];
+  bio: string;
+  purposes: string[];
+}): Promise<AuthUser> {
+  const res = await apiRequest<{ user: AuthUser }>('/api/profile', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  return res.user;
+}
+
+export async function sendChallengeInviteApi(targetUserId: string): Promise<{
+  userId: string;
+  status: 'pending';
+  sentAt: number;
+  expiresAt: number;
+}> {
+  const res = await apiRequest<{
+    invite: {
+      userId: string;
+      status: 'pending';
+      sentAt: number;
+      expiresAt: number;
+    };
+  }>('/api/challenge/invite', {
+    method: 'POST',
+    body: JSON.stringify({ targetUserId }),
+  });
+  return res.invite;
+}

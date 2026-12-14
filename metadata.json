@@ -1,0 +1,6 @@
+{
+  "name": "UNION – Connect Through Interests",
+  "description": "Nền tảng web kết nối và duy trì tình bạn dành riêng cho sinh viên Đại học Bách khoa Hà Nội (HUST).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
