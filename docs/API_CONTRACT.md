@@ -1,7 +1,7 @@
 # Hợp đồng API hiện tại – UNION HUST
 
-> Phạm vi: B1-T4. Mô tả **đúng hành vi hiện có** của `server/createApp.ts` mà Frontend (`src/utils/authApi.ts`) đang dùng.
-> Được kiểm chứng tự động bởi `server/api.contract.test.ts` (chạy trong `bun run test:db`).
+> Phạm vi: B1-T4, cập nhật B1-T5. Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
+> Được kiểm chứng tự động bởi `server/api.contract.test.ts` (qua `createApp`) và `server/server.integration.test.ts` (qua `server.ts` dev/production và `api/index.ts` của Vercel), chạy trong `bun run test:db`.
 > Quy ước chung (CSRF, định dạng lỗi, cookie, mã trạng thái): xem `docs/API_CONVENTIONS.md`.
 > Mục 4 liệt kê **lỗi đã biết** – đó là hành vi hiện tại nhưng **không phải hợp đồng** cần duy trì.
 
@@ -24,6 +24,18 @@
 | 13 | `POST /api/profile/complete` | **Có** | Có | `ProfileOnboardingScreen` | – |
 | 14 | `PATCH /api/profile`, `PATCH /api/profile/:userId` | **Có**, chỉ chính mình | Có | `App` (sửa hồ sơ, đổi ảnh đại diện) – dạng không có `:userId` | – |
 | 15 | `POST /api/challenge/invite` | **Có** | Có | `sendChallengeInviteApi` (**không có màn hình nào gọi**) | – |
+| 16 | `GET /api/health` *(mới, B1-T5)* | Không | Không | (dành cho giám sát/vận hành, Frontend không gọi) | – |
+
+**Phân loại theo yêu cầu truy cập:**
+
+| Nhóm | Route | Cookie phiên | Header chống CSRF |
+|---|---|---|---|
+| Công khai, chỉ đọc | `GET /api/auth/capabilities`, `GET /api/auth/me`, `GET /api/health` | Không cần (`/me` đọc cookie nếu có) | Không |
+| Công khai, thay đổi dữ liệu | `POST /api/auth/register`, `login`, `logout`, `forgot-password`, `reset-password`, `verify-email` | **Không** cần | **Bắt buộc** |
+| Cần đăng nhập, chỉ đọc | `GET /api/account/:userId` | Bắt buộc (`401` nếu thiếu) | Không |
+| Cần đăng nhập, thay đổi dữ liệu | `POST /api/auth/change-password`, `POST /api/auth/verify-email/resend`, `PATCH /api/account[/:userId]/privacy`, `POST /api/profile/complete`, `PATCH /api/profile[/:userId]`, `POST /api/challenge/invite` | Bắt buộc (`401` nếu thiếu) | **Bắt buộc** |
+
+Header chống CSRF được kiểm tra **trước** cookie: request thay đổi dữ liệu thiếu header luôn nhận `403`, dù có đăng nhập hay không.
 
 `:userId` chấp nhận `me` hoặc đúng id của tài khoản đang đăng nhập; id khác (kể cả id không tồn tại) → `403` với cùng thông báo, nên không thể dò id nào tồn tại.
 
@@ -56,7 +68,15 @@ Là **dạng duy nhất** dữ liệu tài khoản rời khỏi máy chủ. Đú
 ## 3. Chi tiết từng endpoint
 
 Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiếng Việt>", "field": "x" }`. Không ghi `field` nghĩa là chỉ có `{ "error" }`.
-Mọi route có "Chống CSRF" đều có thể trả `403` (xem `API_CONVENTIONS.md`); lỗi database → `503`, lỗi khác → `500` (thông báo chung).
+
+Áp dụng cho **mọi** route (không nhắc lại ở từng mục):
+- Route có "Chống CSRF" có thể trả `403` (xem `API_CONVENTIONS.md`).
+- Body không phải JSON hợp lệ (khi `Content-Type: application/json`) → `400 { "error": "Dữ liệu gửi lên không đúng định dạng JSON." }` *(B1-T5, trước đây 500)*.
+- Body lớn hơn **700kb** (716.800 byte, giới hạn không đổi) → `413 { "error": "Dữ liệu gửi lên vượt quá dung lượng cho phép." }` *(B1-T5, trước đây 500)*.
+- Lỗi database → `503`; lỗi khác → `500` (thông báo chung).
+- Mọi phản hồi `/api` có header `X-Request-Id` (UUID) để đối chiếu với log máy chủ *(B1-T5)*.
+
+**Route không tồn tại:** mọi method tới `/api` hoặc `/api/...` không khớp route nào (kể cả sai method trên đường dẫn có thật, ví dụ `GET /api/auth/login`; riêng `OPTIONS` trên đường dẫn có thật vẫn được Express tự trả `200` kèm header `Allow` như trước) → `404 { "error": "Không tìm thấy API được yêu cầu." }` JSON *(B1-T5)*. Áp dụng như nhau ở `createApp`, server cục bộ (`bun run dev`), `server.ts` production và Vercel; không bao giờ trả trang giao diện. Không cần header chống CSRF.
 
 ### 3.1. `GET /api/auth/capabilities`
 - `200 { emailServiceConfigured: boolean, databaseProvider: "postgresql" }`. `emailServiceConfigured` = có `RESEND_API_KEY`.
@@ -137,19 +157,34 @@ Mọi route có "Chống CSRF" đều có thể trả `403` (xem `API_CONVENTION
 - Lỗi: `401` · `400` (thiếu, `me` hoặc chính mình) · `404` (id khác).
 - Frontend hiện **không** gọi route này. Sẽ được thay bằng API lời mời thật ở các giai đoạn sau.
 
+### 3.16. `GET /api/health` *(B1-T5)*
+- Không cần đăng nhập, không cần header chống CSRF. Có `Cache-Control: no-store`. `HEAD` cũng được.
+- Sẵn sàng → `200 { "status": "ok", "checks": { "database": "ok" } }`.
+- Không khả dụng → `503 { "status": "unavailable", "checks": { "database": "unavailable" }, "error": "Hệ thống dữ liệu UNION HUST tạm thời không khả dụng. Vui lòng thử lại sau." }`. Trường hợp: không kết nối/truy vấn được PostgreSQL, khởi tạo database thất bại (thiếu cấu hình, chưa migrate, schema lệch), hoặc quá **3 giây**. Trên Vercel, khi ứng dụng chưa khởi tạo được, `/api/health` vẫn trả đúng dạng `503` này.
+- Mỗi lần gọi chỉ chạy `SELECT 1`; kiểm tra migration/schema chỉ chạy **một lần** khi khởi tạo.
+- Không chứa thông tin kết nối, máy chủ, phiên bản, schema hay dữ liệu người dùng. Chi tiết lỗi chỉ ghi log máy chủ (kèm request ID).
+
 ## 4. Lỗi đã biết và sai lệch (KHÔNG phải hợp đồng)
+
+**Đã xử lý ở B1-T5** (nay là hợp đồng, xem đầu mục 3):
+
+| # | Trước T5 | Sau T5 | Kiểm thử |
+|---|---|---|---|
+| K1 | JSON sai định dạng → `500` | `400 { error }` | test thường (trước là `todo`) |
+| K2 | Body > 700kb → `500` | `413 { error }`, giới hạn giữ nguyên 700kb | test thường (trước là `todo`) |
+| K3 | `/api` không tồn tại: `createApp`/Vercel trả HTML 404; server cục bộ và `server.ts` production với GET trả **trang SPA `200`** | `404 { error }` JSON ở mọi điểm khởi chạy, mọi method | test thường (trước là `todo`) + kiểm thử qua server thật |
+
+**Còn tồn tại:**
 
 | # | Hiện tượng | Ảnh hưởng | Xử lý |
 |---|---|---|---|
-| K1 | JSON sai định dạng → `500` thay vì `400` | Thông báo lỗi sai bản chất | T5 (đã thống nhất). Test `todo` |
-| K2 | Body > 700kb → `500` thay vì `413` | Như trên | Đề xuất cùng T5. Test `todo` |
-| K3 | Route `/api/...` không tồn tại: `createApp`/Vercel trả trang HTML 404 của Express; server cục bộ (`server.ts`) với GET trả **trang SPA `200`** | Client API nhận HTML thay vì JSON | Chờ xác nhận. Test `todo` |
-| K4 | IP lấy từ header `X-Forwarded-For` do client tự đặt ⇒ vượt được rate limit theo IP (đăng ký, quên mật khẩu, khóa đăng nhập theo IP+email) | Giảm hiệu quả chống spam/brute-force | Chờ xác nhận (phụ thuộc hạ tầng Vercel). Test `todo` |
-| K5 | Đăng nhập với email chưa đăng ký bỏ qua bước băm mật khẩu (timing) | Có thể đoán email đã đăng ký qua thời gian phản hồi | T6 (đã thống nhất) |
-| K6 | Đổi/đặt lại mật khẩu không nằm trong một transaction | Lỗi giữa chừng có thể để lại trạng thái dở dang | T6 (đã thống nhất) |
-| D1 | `PATCH /api/profile` kiểm tra khác onboarding (mục 3.14), lỗi không có `field` | Không nhất quán; Frontend đã tự kiểm tra trước khi gửi nên chưa gây lỗi | Chờ quyết định |
-| D2 | Frontend: tiền tố `/api/auth/verify-email` trong danh sách endpoint công khai cũng khớp `/api/auth/verify-email/resend` ⇒ 401 từ resend không phát sự kiện hết phiên | Hết phiên khi bấm "gửi lại" không tự đưa về `/login` (vẫn hiện thông báo lỗi) | Không sửa (Frontend đóng băng) – ghi nhận |
-| D3 | `databaseProvider` trong `/me` và `/capabilities` là thông tin nội bộ, giao diện không dùng; Frontend vẫn khai báo `'sqlite'` và mặc định `'sqlite'` | Không ảnh hưởng hiển thị | Chờ quyết định |
-| D4 | `GET /api/auth/capabilities`, `GET /api/account/:userId`, `POST /api/challenge/invite`, các biến thể `/:userId` – Frontend không dùng | Bề mặt API thừa | Giữ nguyên (không đổi hợp đồng) |
+| K4 | IP lấy từ header `X-Forwarded-For` do client tự đặt ⇒ vượt được rate limit theo IP (đăng ký, quên mật khẩu, khóa đăng nhập theo IP+email) | Giảm hiệu quả chống spam/brute-force | **T6** (đã thống nhất). Test `todo` |
+| K5 | Đăng nhập với email chưa đăng ký bỏ qua bước băm mật khẩu (timing) | Có thể đoán email đã đăng ký qua thời gian phản hồi | **T6** (đã thống nhất) |
+| K6 | Đổi/đặt lại mật khẩu không nằm trong một transaction | Lỗi giữa chừng có thể để lại trạng thái dở dang | **T6** (đã thống nhất) |
+| D1 | `PATCH /api/profile` kiểm tra khác onboarding (mục 3.14), lỗi không có `field` | Không nhất quán; Frontend đã tự kiểm tra trước khi gửi nên chưa gây lỗi | **Giữ nguyên** (quyết định ở T5) |
+| D2 | Frontend: tiền tố `/api/auth/verify-email` trong danh sách endpoint công khai cũng khớp `/api/auth/verify-email/resend` ⇒ 401 từ resend không phát sự kiện hết phiên | Hết phiên khi bấm "gửi lại" không tự đưa về `/login` (vẫn hiện thông báo lỗi) | Xem xét ở **T7** (chưa sửa Frontend) |
+| D3 | `databaseProvider` trong `/me` và `/capabilities` là thông tin nội bộ, giao diện không dùng; Frontend vẫn khai báo `'sqlite'` và mặc định `'sqlite'` | Không ảnh hưởng hiển thị | **Giữ nguyên** trong hợp đồng (quyết định ở T5) |
+| D4 | `GET /api/auth/capabilities`, `GET /api/account/:userId`, `POST /api/challenge/invite`, các biến thể `/:userId` – Frontend không dùng | Bề mặt API thừa | **Giữ nguyên**, không xóa endpoint (quyết định ở T5) |
 | D5 | `429` không có header `Retry-After`; thời gian chờ chỉ nằm trong câu thông báo | Client máy không đọc được thời gian chờ | Ghi nhận |
-| D6 | Cookie luôn có `Secure; SameSite=None; Partitioned` | Truy cập bằng HTTP qua địa chỉ không phải `localhost` (ví dụ IP mạng LAN) thì trình duyệt không lưu cookie ⇒ không đăng nhập được | Ghi nhận |
+| D6 | Cookie luôn có `Secure; SameSite=None; Partitioned` | Truy cập bằng HTTP qua địa chỉ không phải `localhost` (ví dụ IP mạng LAN) thì trình duyệt không lưu cookie ⇒ không đăng nhập được | Ghi nhận (không đổi cookie ở T5) |
+| D7 | Lỗi đọc body khác K1/K2 (ví dụ `Content-Type: application/json; charset=latin1` → bộ mã không hỗ trợ) vẫn trả `500` | Hiếm gặp; client gửi sai bộ mã nhận lỗi hệ thống thay vì `415` | Ghi nhận, chờ quyết định (ngoài phạm vi K1–K3) |

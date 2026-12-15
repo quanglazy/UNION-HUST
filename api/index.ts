@@ -11,6 +11,33 @@ import {
 
 let appPromise: Promise<Express> | null = null;
 
+/**
+ * GET /api/health khi ứng dụng chưa khởi tạo được (thiếu cấu hình, database không khả dụng…):
+ * vẫn trả đúng hợp đồng health check (503, không lộ chi tiết). Xem docs/API_CONTRACT.md.
+ */
+function isHealthRequest(req: IncomingMessage): boolean {
+  return (req.url ?? '').split('?')[0].toLowerCase() === '/api/health';
+}
+
+function sendInitFailure(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  error: string
+) {
+  const health = isHealthRequest(req);
+  res.statusCode = health ? 503 : status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (health) res.setHeader('Cache-Control', 'no-store');
+  res.end(
+    JSON.stringify(
+      health
+        ? { status: 'unavailable', checks: { database: 'unavailable' }, error }
+        : { error }
+    )
+  );
+}
+
 async function getApp(): Promise<Express> {
   if (!appPromise) {
     appPromise = Promise.resolve()
@@ -43,13 +70,11 @@ export default async function handler(
     if (err instanceof EnvConfigError) {
       // Không trả chi tiết cấu hình ra ngoài; chi tiết chỉ ghi vào log máy chủ.
       console.error(`[env] ${err.message}`);
-      res.statusCode = 503;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(
-        JSON.stringify({
-          error:
-            'Máy chủ UNION HUST chưa được cấu hình đúng. Vui lòng thử lại sau.',
-        })
+      sendInitFailure(
+        req,
+        res,
+        503,
+        'Máy chủ UNION HUST chưa được cấu hình đúng. Vui lòng thử lại sau.'
       );
       return;
     }
@@ -59,14 +84,13 @@ export default async function handler(
       err instanceof DatabaseConfigError ||
       err instanceof DatabaseSchemaError ||
       err instanceof DatabaseUnavailableError;
-    res.statusCode = databaseProblem ? 503 : 500;
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.end(
-      JSON.stringify({
-        error: databaseProblem
-          ? 'Hệ thống dữ liệu UNION HUST tạm thời không khả dụng. Vui lòng thử lại sau.'
-          : 'Không thể khởi tạo máy chủ API UNION HUST.',
-      })
+    sendInitFailure(
+      req,
+      res,
+      databaseProblem ? 503 : 500,
+      databaseProblem
+        ? 'Hệ thống dữ liệu UNION HUST tạm thời không khả dụng. Vui lòng thử lại sau.'
+        : 'Không thể khởi tạo máy chủ API UNION HUST.'
     );
   }
 }

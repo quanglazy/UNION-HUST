@@ -10,17 +10,24 @@
  *   xóa sạch + migrate trước khi chạy (server/database/testing/testDatabase.ts). Cần "bun run db:up".
  * - Không gửi email thật, không ra Internet: fetch tới api.resend.com bị chặn lại và ghi vào
  *   "hộp thư giả"; mọi địa chỉ ngoài 127.0.0.1 khác đều bị từ chối.
- * - Lỗi ĐÃ BIẾT (sẽ xử lý ở T5/T6) KHÔNG được ghi thành hợp đồng: chúng được viết dưới dạng
- *   test "todo" mô tả hành vi ĐÚNG mong muốn (không làm hỏng bộ test khi chưa sửa).
- * - Mọi phản hồi trong suốt bộ test được thu thập và quét ở cuối: không được chứa hash/salt
- *   mật khẩu, hash token, token phiên hay token email.
+ * - Lỗi ĐÃ BIẾT chưa sửa KHÔNG được ghi thành hợp đồng: chúng được viết dưới dạng test "todo"
+ *   mô tả hành vi ĐÚNG mong muốn (không làm hỏng bộ test khi chưa sửa). K1–K3 đã sửa ở B1-T5
+ *   và trở thành test thường; K4 còn "todo" chờ T6.
+ * - Mọi phản hồi VÀ mọi dòng log trong suốt bộ test được thu thập và quét ở cuối: không được chứa
+ *   hash/salt mật khẩu, hash token, token phiên, token email, mật khẩu, cookie hay email.
  */
 import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { createApp, SESSION_COOKIE_NAME } from './createApp.ts';
-import { createAccountStore } from './db.ts';
+import { type AccountStore, createAccountStore } from './db.ts';
+import {
+  API_NOT_FOUND_MESSAGE,
+  DATABASE_UNAVAILABLE_MESSAGE,
+  MALFORMED_JSON_MESSAGE,
+  PAYLOAD_TOO_LARGE_MESSAGE,
+} from './middleware/errorHandler.ts';
 import { runMigrations, silentLogger } from './database/migrator.ts';
 import {
   openDisposableTestDatabase,
@@ -70,6 +77,41 @@ interface SentEmail { to: string[]; subject: string; text: string; html: string 
 const outbox: SentEmail[] = [];
 let resendStatus = 200;
 const collected: { where: string; text: string }[] = [];
+const logLines: string[] = [];
+const captureLogger = { info: (l: string) => { logLines.push(l); }, error: (l: string) => { logLines.push(l); } };
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// Mọi mật khẩu dùng trong bộ test đều khớp mẫu này (dùng để quét log).
+const TEST_PASSWORD_PATTERN = /HopDong|Pass2026|MatKhau|KhacHan|Abcdefg1|BiMat/;
+
+/** Chạy một app riêng (store giả hoặc store thật riêng) cho các kiểm thử health check. */
+async function startSeparateApp(appStore: AccountStore, healthTimeoutMs?: number) {
+  const lines: string[] = [];
+  const { app } = await createApp({
+    store: appStore,
+    healthTimeoutMs,
+    logger: { info: (l) => { lines.push(l); }, error: (l) => { lines.push(l); } },
+  });
+  const srv = await new Promise<Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  return {
+    url,
+    lines,
+    async health() {
+      const res = await realFetch(`${url}/api/health`);
+      const text = await res.text();
+      collected.push({ where: `GET /api/health (app riêng) → ${res.status}`, text });
+      return { status: res.status, text, data: JSON.parse(text), headers: res.headers };
+    },
+    close: () => new Promise<void>((resolve) => srv.close(() => resolve())),
+  };
+}
+
+/** Store giả tối thiểu cho health check: chỉ init() và ping() được gọi. */
+function fakeStore(ping: () => Promise<void>, init: () => Promise<void> = async () => {}): AccountStore {
+  return { provider: 'postgresql', init, ping, close: async () => {} } as unknown as AccountStore;
+}
 
 let testDb: DisposableTestDatabase;
 let store: ReturnType<typeof createAccountStore>;
@@ -261,7 +303,7 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
     }) as typeof fetch;
 
     store = createAccountStore({ databaseUrl: testDb.target.connectionString });
-    const { app } = await createApp({ store });
+    const { app } = await createApp({ store, logger: captureLogger });
     server = await new Promise<Server>((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
@@ -1001,25 +1043,298 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
   });
 
   // =========================================================================
+  // K1–K3 (đã sửa ở B1-T5; trước đây là test "todo")
+  // =========================================================================
+  describe('Xử lý lỗi request: K1 JSON sai định dạng, K2 body quá lớn, K3 API không tồn tại', () => {
+    it('K1: JSON sai định dạng → 400 { error } (trước T5: 500)', async () => {
+      const r = await api('POST', '/api/auth/login', { rawBody: '{"email": "x@sis.hust.edu.vn",' });
+      assertErrorBody(r, 400);
+      assert.deepEqual(r.data, { error: MALFORMED_JSON_MESSAGE });
+    });
+
+    it('K1: mọi route nhận body, mọi dạng JSON hỏng → 400, không đặt cookie, không thay đổi dữ liệu, phiên vẫn còn', async () => {
+      const u = await registerUser();
+      const usersBefore = (await sql('SELECT count(*)::int AS n FROM users'))[0].n;
+      const malformed = ['{"email": "x@sis.hust.edu.vn",', '{email: 1}', "{'a': 1}", 'null', '123', '"chuoi"', '[1,', '{"a":1}}'];
+      for (const [method, path] of MUTATION_ROUTES) {
+        for (const raw of malformed) {
+          const r = await api(method, path, { cookie: u.cookie, rawBody: raw });
+          assert.equal(r.status, 400, `${method} ${path} với body ${raw}: ${r.text}`);
+          assert.deepEqual(r.data, { error: MALFORMED_JSON_MESSAGE });
+          assert.equal(r.setCookie, null);
+        }
+      }
+      assert.equal((await sql('SELECT count(*)::int AS n FROM users'))[0].n, usersBefore);
+      assert.equal((await me(u.cookie)).data.authenticated, true, 'logout với body hỏng không được hủy phiên');
+    });
+
+    it('K1: không lộ nội dung body hỏng (có mật khẩu) trong phản hồi hay log', async () => {
+      const secret = 'BiMatTrongJson#2026';
+      const r = await api('POST', '/api/auth/login', { rawBody: `{"email":"a@sis.hust.edu.vn","password":"${secret}"` });
+      assert.equal(r.status, 400);
+      assert.ok(!r.text.includes(secret));
+      assert.ok(!logLines.some((l) => l.includes(secret)), 'log chứa nội dung body');
+      assert.ok(logLines.some((l) => l.includes('entity.parse.failed')), 'log ghi loại lỗi để truy vết');
+    });
+
+    it('K1 không đổi hợp đồng cũ: JSON hợp lệ nhưng sai kiểu, hoặc Content-Type không phải JSON → vẫn 400 kèm field như trước', async () => {
+      assertErrorBody(await api('POST', '/api/auth/register', { rawBody: '[]' }), 400, 'email');
+      assertErrorBody(await api('POST', '/api/auth/register', { rawBody: '{"email": 5}' }), 400, 'email');
+      const res = await realFetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'text/plain' },
+        body: '{"email":"x@sis.hust.edu.vn"',
+      });
+      const text = await res.text();
+      collected.push({ where: 'POST /api/auth/register text/plain', text });
+      assert.equal(res.status, 400);
+      assert.equal(JSON.parse(text).field, 'email');
+    });
+
+    it('K2: body vượt giới hạn 700kb → 413 { error } (trước T5: 500); dữ liệu không đổi', async () => {
+      const u = await onboardedUser();
+      const r = await api('PATCH', '/api/profile', { cookie: u.cookie, body: { bio: 'x'.repeat(800_000) } });
+      assertErrorBody(r, 413);
+      assert.deepEqual(r.data, { error: PAYLOAD_TOO_LARGE_MESSAGE });
+      assert.deepEqual((await me(u.cookie)).data.user.profile, VALID_ONBOARDING);
+    });
+
+    it('K2: giới hạn GIỮ NGUYÊN 700kb (716.800 byte): ngay dưới giới hạn vẫn được xử lý, ngay trên giới hạn → 413', async () => {
+      const LIMIT = 700 * 1024;
+      const bodyOfSize = (size: number) => {
+        const head = '{"email":"x@gmail.com","pad":"';
+        const tail = '"}';
+        return head + 'a'.repeat(size - head.length - tail.length) + tail;
+      };
+      const under = await api('POST', '/api/auth/register', { rawBody: bodyOfSize(LIMIT) });
+      assertErrorBody(under, 400, 'email');
+      const over = await api('POST', '/api/auth/register', { rawBody: bodyOfSize(LIMIT + 1) });
+      assertErrorBody(over, 413);
+      // Ảnh đại diện lớn nhất hợp lệ (480.000 ký tự) vẫn nằm trong giới hạn.
+      const u = await onboardedUser();
+      const avatar = `data:image/png;base64,${'A'.repeat(480_000 - 22)}`;
+      const ok = await api('PATCH', '/api/profile', { cookie: u.cookie, body: { avatar } });
+      assert.equal(ok.status, 200, ok.text.slice(0, 200));
+    });
+
+    it('K3: route /api không tồn tại → 404 JSON (trước T5: trang HTML)', async () => {
+      const r = await api('GET', '/api/khong-ton-tai');
+      assertErrorBody(r, 404);
+      assert.deepEqual(r.data, { error: API_NOT_FOUND_MESSAGE });
+    });
+
+    it('K3: mọi method trên nhiều đường dẫn /api không tồn tại → 404 JSON, không cần header chống CSRF', async () => {
+      const paths = ['/api', '/api/', '/api/khong-ton-tai', '/api/auth', '/api/auth/khong-co', '/api/profile/complete/them', '/API/AUTH/KHONG-CO', '/api/khong-ton-tai?token=abc'];
+      for (const path of paths) {
+        for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+          for (const csrf of [true, false]) {
+            const r = await api(method, path, { csrf, body: method === 'GET' || method === 'OPTIONS' ? undefined : {} });
+            assert.equal(r.status, 404, `${method} ${path}: ${r.status} ${r.text.slice(0, 80)}`);
+            assert.match(r.headers.get('content-type') ?? '', /application\/json/);
+            assert.deepEqual(r.data, { error: API_NOT_FOUND_MESSAGE });
+          }
+        }
+      }
+      const head = await realFetch(`${baseUrl}/api/khong-ton-tai`, { method: 'HEAD' });
+      assert.equal(head.status, 404);
+    });
+
+    it('K3: sai method trên route có thật → 404 JSON; route có thật vẫn hoạt động bình thường', async () => {
+      for (const [method, path] of [
+        ['GET', '/api/auth/login'], ['GET', '/api/auth/logout'], ['POST', '/api/auth/me'],
+        ['PUT', '/api/profile'], ['DELETE', '/api/account/privacy'], ['GET', '/api/challenge/invite'],
+        ['POST', '/api/health'], ['DELETE', '/api/auth/capabilities'],
+      ]) {
+        const r = await api(method, path, { body: method === 'GET' ? undefined : {} });
+        assert.equal(r.status, 404, `${method} ${path}`);
+        assert.deepEqual(r.data, { error: API_NOT_FOUND_MESSAGE });
+      }
+      assert.equal((await api('GET', '/api/auth/capabilities')).status, 200);
+      assert.equal((await api('GET', '/api/account/privacy')).status, 401, 'GET /api/account/:userId vẫn khớp như trước');
+    });
+  });
+
+  // =========================================================================
+  describe('GET /api/health (B1-T5)', () => {
+    it('200 { status: "ok", checks: { database: "ok" } }; không cache; không cần đăng nhập hay header chống CSRF', async () => {
+      const r = await api('GET', '/api/health', { csrf: false });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.data, { status: 'ok', checks: { database: 'ok' } });
+      assert.equal(r.headers.get('cache-control'), 'no-store');
+      assert.match(r.headers.get('x-request-id') ?? '', UUID_RE);
+      const head = await realFetch(`${baseUrl}/api/health`, { method: 'HEAD' });
+      assert.equal(head.status, 200);
+    });
+
+    it('không tiết lộ thông tin kết nối, phiên bản, schema hay dữ liệu', async () => {
+      const r = await api('GET', '/api/health');
+      assert.doesNotMatch(r.text, /postgres|union_hust|127\.0\.0\.1|localhost|5432|password|version|pgmigrations|users/i);
+      assert.deepEqual(Object.keys(r.data).sort(), ['checks', 'status']);
+    });
+
+    it('không kiểm tra lại migration/schema ở mỗi request (đã kiểm tra một lần khi khởi tạo)', async () => {
+      await sql('DROP INDEX idx_sessions_expires_at');
+      try {
+        for (let i = 0; i < 3; i++) assert.equal((await api('GET', '/api/health')).status, 200);
+      } finally {
+        // Khôi phục đúng định nghĩa của migration 20261214180100000_sessions-expires-at-index.
+        await sql('CREATE INDEX idx_sessions_expires_at ON sessions (expires_at)');
+      }
+    });
+
+    it('PostgreSQL không khả dụng → 503 { status: "unavailable", checks, error }; không lộ chi tiết lỗi; phục hồi → 200', async () => {
+      let down = true;
+      const app = await startSeparateApp(fakeStore(async () => {
+        if (down) throw Object.assign(new Error('connect ECONNREFUSED 10.9.8.7:5432 password=lo-ra-khong'), { code: 'ECONNREFUSED' });
+      }));
+      try {
+        const r = await app.health();
+        assert.equal(r.status, 503);
+        assert.deepEqual(r.data, {
+          status: 'unavailable',
+          checks: { database: 'unavailable' },
+          error: DATABASE_UNAVAILABLE_MESSAGE,
+        });
+        assert.equal(r.headers.get('cache-control'), 'no-store');
+        assert.doesNotMatch(r.text, /ECONNREFUSED|10\.9\.8\.7|5432|lo-ra-khong/);
+        const rid = r.headers.get('x-request-id') ?? '';
+        assert.ok(app.lines.some((l) => l.startsWith('[health]') && l.includes(rid) && l.includes('ECONNREFUSED')), 'log ghi mã lỗi kèm request ID');
+        down = false;
+        assert.equal((await app.health()).status, 200);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('store thật mất kết nối (pool đã đóng) → 503', async () => {
+      const ownStore = createAccountStore({ databaseUrl: testDb.target.connectionString });
+      const app = await startSeparateApp(ownStore);
+      try {
+        assert.equal((await app.health()).status, 200);
+        await ownStore.close();
+        const r = await app.health();
+        assert.equal(r.status, 503);
+        assert.equal(r.data.status, 'unavailable');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('khởi tạo database thất bại (ví dụ schema lệch sau khi khởi động lại) → 503', async () => {
+      let calls = 0;
+      const app = await startSeparateApp(fakeStore(async () => {}, async () => {
+        calls += 1;
+        if (calls > 1) throw new Error('Schema database không khớp');
+      }));
+      try {
+        assert.equal((await app.health()).status, 503);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('database treo → 503 trong giới hạn thời gian (không chờ vô hạn)', async () => {
+      const app = await startSeparateApp(fakeStore(() => new Promise<void>(() => {})), 150);
+      try {
+        const started = Date.now();
+        const r = await app.health();
+        const elapsed = Date.now() - started;
+        assert.equal(r.status, 503);
+        assert.ok(elapsed >= 140 && elapsed < 2000, `mất ${elapsed}ms`);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  // =========================================================================
+  describe('Request ID và log (B1-T5)', () => {
+    it('mỗi phản hồi /api có header X-Request-Id (UUID) khác nhau; kể cả lỗi 400/401/403/404', async () => {
+      const ids = new Set<string>();
+      for (const r of [
+        await api('GET', '/api/auth/me'),
+        await api('POST', '/api/auth/login', { body: {} }),
+        await api('POST', '/api/auth/change-password', { body: {} }),
+        await api('POST', '/api/auth/logout', { csrf: false }),
+        await api('GET', '/api/khong-ton-tai'),
+        await api('POST', '/api/auth/login', { rawBody: '{' }),
+      ]) {
+        const rid = r.headers.get('x-request-id') ?? '';
+        assert.match(rid, UUID_RE);
+        ids.add(rid);
+      }
+      assert.equal(ids.size, 6);
+    });
+
+    it('một dòng log mỗi request: method, đường dẫn, status, thời gian xử lý, request ID', async () => {
+      const r = await api('GET', '/api/auth/me');
+      const rid = r.headers.get('x-request-id')!;
+      const line = logLines.find((l) => l.includes(rid));
+      assert.ok(line, 'không tìm thấy dòng log của request');
+      assert.match(line, new RegExp(`^\\[http\\] GET /api/auth/me 200 \\d+ms rid=${rid}$`));
+      const nf = await api('DELETE', '/api/khong-ton-tai');
+      assert.ok(logLines.some((l) => l === `[http] DELETE /api/khong-ton-tai 404 ${l.split(' ')[4]} rid=${nf.headers.get('x-request-id')}`));
+    });
+
+    it('log lỗi 500 có request ID trùng với header phản hồi', async () => {
+      const u = await registerUser();
+      const original = store.updateUserPrivacy.bind(store);
+      (store as any).updateUserPrivacy = async () => { throw new Error('lỗi nội bộ giả lập'); };
+      try {
+        const r = await api('PATCH', '/api/account/privacy', { cookie: u.cookie, body: { showInDiscover: true } });
+        assert.equal(r.status, 500);
+        const rid = r.headers.get('x-request-id')!;
+        assert.ok(logLines.some((l) => l.startsWith('[api] PATCH /api/account/privacy') && l.includes(`rid=${rid}`) && l.includes('lỗi nội bộ giả lập')));
+        assert.ok(logLines.some((l) => l.startsWith('[http] PATCH /api/account/privacy 500') && l.includes(rid)));
+      } finally {
+        (store as any).updateUserPrivacy = original;
+      }
+    });
+
+    it('không ghi query string, header Authorization, cookie hay body vào log', async () => {
+      const u = await registerUser();
+      const before = logLines.length;
+      const r = await api('GET', '/api/auth/me?token=QUERY-SECRET-123&password=QS-PW', {
+        cookie: u.cookie,
+        headers: { Authorization: 'Bearer AUTH-SECRET-XYZ' },
+      });
+      assert.equal(r.status, 200);
+      await api('POST', '/api/auth/login', { body: { email: u.email, password: 'BiMatBodyLog2026' } });
+      const newLines = logLines.slice(before).join('\n');
+      for (const s of ['QUERY-SECRET-123', 'QS-PW', 'AUTH-SECRET-XYZ', 'Bearer', u.cookie.split('=')[1], 'BiMatBodyLog2026', u.email, '?']) {
+        assert.ok(!newLines.includes(s), `log chứa "${s}"`);
+      }
+      assert.ok(newLines.includes('[http] GET /api/auth/me 200'));
+    });
+
+    it('request không thuộc /api không bị ghi log và không có X-Request-Id', async () => {
+      const before = logLines.length;
+      const res = await realFetch(`${baseUrl}/favicon.ico`);
+      await res.text();
+      assert.equal(res.headers.get('x-request-id'), null);
+      assert.equal(logLines.length, before);
+    });
+  });
+
+  // =========================================================================
   describe('Lỗi hệ thống và bảo mật dữ liệu phản hồi', () => {
     it('lỗi không lường trước → 500 { error } chung, không lộ thông tin nội bộ', async () => {
       const u = await registerUser();
       // Không thể gây lỗi nội bộ từ bên ngoài qua API hợp lệ, nên tạm thay một phương thức của store
       // để ném lỗi có chứa dữ liệu nhạy cảm, rồi kiểm tra phản hồi không để lộ dữ liệu đó.
+      // ("detail" giống lỗi PostgreSQL thật: chứa giá trị dữ liệu, không bao giờ được ghi log.)
       const original = store.updateUserPrivacy.bind(store);
       (store as any).updateUserPrivacy = async () => {
-        throw Object.assign(new Error(`lỗi nội bộ: password_hash=deadbeef user=${u.email}`), { code: 'XX000', detail: u.email });
+        throw Object.assign(new Error('lỗi nội bộ: password_hash=deadbeef'), { code: 'XX000', detail: `Key (email)=(${u.email})` });
       };
-      const prevError = console.error;
-      console.error = () => {};
       try {
         const r = await api('PATCH', '/api/account/privacy', { cookie: u.cookie, body: { showInDiscover: false } });
         assert.equal(r.status, 500);
         assert.deepEqual(r.data, { error: GENERIC_500 });
         assert.ok(!r.text.includes('deadbeef') && !r.text.includes(u.email) && !r.text.includes('stack'));
+        assert.ok(!logLines.some((l) => l.includes(u.email)), '"detail" của lỗi không được ghi log');
       } finally {
         (store as any).updateUserPrivacy = original;
-        console.error = prevError;
       }
     });
 
@@ -1054,6 +1369,29 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
         assert.ok(!/[0-9a-f]{64}/.test(text) || /data:image/.test(text), `${where}: body chứa chuỗi giống token`);
       }
     });
+
+    it('không dòng log nào trong toàn bộ bộ test chứa mật khẩu, hash/salt, token, cookie, email hay query string', async () => {
+      const secrets = new Set<string>();
+      for (const row of await sql('SELECT password_hash, password_salt FROM users')) {
+        secrets.add(row.password_hash);
+        secrets.add(row.password_salt);
+      }
+      for (const row of await sql('SELECT token_hash FROM sessions UNION ALL SELECT token_hash FROM auth_tokens')) {
+        secrets.add(row.token_hash);
+      }
+      for (const mail of outbox) {
+        for (const m of mail.text.matchAll(/token=([0-9a-f]{64})/g)) secrets.add(m[1]);
+      }
+      assert.ok(logLines.length > 300, `đã thu thập ${logLines.length} dòng log`);
+      for (const line of logLines) {
+        assert.doesNotMatch(line, TEST_PASSWORD_PATTERN, `log chứa mật khẩu: ${line}`);
+        assert.doesNotMatch(line, /[0-9a-f]{32,}/, `log chứa chuỗi giống hash/token: ${line}`);
+        assert.doesNotMatch(line, /union_session|cookie|authorization|bearer/i, `log chứa cookie/authorization: ${line}`);
+        assert.doesNotMatch(line, /@(sis\.)?hust\.edu\.vn|@gmail/i, `log chứa email: ${line}`);
+        assert.ok(!line.includes('?'), `log chứa query string: ${line}`);
+        for (const s of secrets) assert.ok(!line.includes(s), `log chứa giá trị bí mật: ${line}`);
+      }
+    });
   });
 
   // =========================================================================
@@ -1061,30 +1399,7 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
   // Đánh dấu "todo": không làm hỏng bộ test khi chưa sửa; sẽ chuyển thành test thường khi sửa.
   // =========================================================================
   describe('Lỗi đã biết (todo – không phải hợp đồng)', () => {
-    it('JSON sai định dạng → 400 { error } (hiện tại: 500) – xử lý ở T5', { todo: 'KNOWN-ISSUE T5' }, async () => {
-      const prevError = console.error;
-      console.error = () => {};
-      try {
-        const r = await api('POST', '/api/auth/login', { rawBody: '{"email": "x@sis.hust.edu.vn",' });
-        assertErrorBody(r, 400);
-      } finally {
-        console.error = prevError;
-      }
-    });
-
-    it('body vượt giới hạn 700kb → 413 { error } (hiện tại: 500) – đề xuất xử lý cùng T5', { todo: 'KNOWN-ISSUE T5' }, async () => {
-      const u = await registerUser();
-      const prevError = console.error;
-      console.error = () => {};
-      try {
-        const r = await api('PATCH', '/api/profile', { cookie: u.cookie, body: { bio: 'x'.repeat(800_000) } });
-        assertErrorBody(r, 413);
-      } finally {
-        console.error = prevError;
-      }
-    });
-
-    it('header X-Forwarded-For do client tự đặt không vượt được giới hạn đăng ký theo IP (hiện tại: vượt được) – cần xác nhận', { todo: 'KNOWN-ISSUE (chờ xác nhận)' }, async () => {
+    it('K4: header X-Forwarded-For do client tự đặt không vượt được giới hạn đăng ký theo IP (hiện tại: vượt được) – xử lý ở T6', { todo: 'KNOWN-ISSUE K4 – T6' }, async () => {
       for (let i = 0; i < 10; i++) {
         assert.equal((await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } })).status, 400);
       }
@@ -1093,11 +1408,6 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
         body: { email: 'x@gmail.com' },
       });
       assertErrorBody(spoofed, 429);
-    });
-
-    it('route /api không tồn tại → 404 JSON { error } (hiện tại: trang HTML mặc định của Express) – cần xác nhận', { todo: 'KNOWN-ISSUE (chờ xác nhận)' }, async () => {
-      const r = await api('GET', '/api/khong-ton-tai');
-      assertErrorBody(r, 404);
     });
   });
 });

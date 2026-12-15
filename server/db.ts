@@ -192,7 +192,21 @@ function rowToStoredAccount(row: RawUserRow): StoredAccount {
 
 const USER_EMAIL_UNIQUE = 'users_email_key';
 
-class PostgresAccountStore implements AccountStore {
+/**
+ * Kiểm tra nhanh khả năng truy vấn database, dùng cho GET /api/health (B1-T5).
+ * Tách riêng khỏi AccountStore để interface đó giữ nguyên.
+ */
+export interface DatabaseHealthProbe {
+  ping(): Promise<void>;
+}
+
+export function supportsHealthProbe(
+  store: AccountStore
+): store is AccountStore & DatabaseHealthProbe {
+  return typeof (store as Partial<DatabaseHealthProbe>).ping === 'function';
+}
+
+class PostgresAccountStore implements AccountStore, DatabaseHealthProbe {
   readonly provider = 'postgresql' as const;
   private readonly pool: pg.Pool;
   private readonly connection: PostgresConnectionConfig;
@@ -252,6 +266,11 @@ class PostgresAccountStore implements AccountStore {
 
   async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  /** Một truy vấn rẻ nhất có thể; không kiểm tra lại migration/schema. */
+  async ping(): Promise<void> {
+    await this.pool.query('SELECT 1');
   }
 
   private async withTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
@@ -561,7 +580,7 @@ class PostgresAccountStore implements AccountStore {
 
 export function createAccountStore(options?: {
   databaseUrl?: string;
-}): AccountStore & { readonly label: string } {
+}): AccountStore & DatabaseHealthProbe & { readonly label: string } {
   const databaseUrl = (
     options?.databaseUrl ??
     process.env.DATABASE_URL ??

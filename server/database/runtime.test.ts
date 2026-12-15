@@ -130,6 +130,12 @@ describe('Cấu hình PostgreSQL-only (không kết nối database)', () => {
     const files = [
       'server/db.ts',
       'server/createApp.ts',
+      // B1-T5: mã đã tách khỏi createApp.ts
+      ...['routes', 'middleware', 'lib'].flatMap((dir) =>
+        fs.readdirSync(path.join(PROJECT_ROOT, 'server', dir))
+          .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
+          .map((f) => `server/${dir}/${f}`)
+      ),
       'server/database/connection.ts',
       'server/database/targets.ts',
       'server/database/migrator.ts',

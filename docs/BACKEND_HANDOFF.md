@@ -2,8 +2,8 @@
 
 Tài liệu này dành cho giai đoạn triển khai Backend production (bằng Claude Code trên VS Code) mà **không làm phá vỡ UI/UX và quy tắc nghiệp vụ đã chốt ở Frontend (Đợt 1–10.1)**.
 
-## 1. Danh sách API đang hoạt động thật (`server/createApp.ts`)
-Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpRequest` (CSRF guard) và cookie phiên `HttpOnly`.
+## 1. Danh sách API đang hoạt động thật (`server/createApp.ts` lắp ráp, route trong `server/routes/`)
+Mọi route thay đổi dữ liệu (POST/PATCH) đều yêu cầu header `X-Requested-With: XMLHttpRequest` (CSRF guard). **Không phải** route nào cũng cần cookie phiên: `register`, `login`, `logout`, `forgot-password`, `reset-password`, `verify-email` là route công khai; các route còn lại (đổi mật khẩu, gửi lại email xác minh, tài khoản, quyền riêng tư, hồ sơ, lời mời 3 phút) cần cookie phiên `HttpOnly` và trả `401` khi thiếu. Phân loại đầy đủ và hợp đồng chi tiết: `docs/API_CONTRACT.md`; quy ước: `docs/API_CONVENTIONS.md`.
 
 | Method & Endpoint | Chức năng | Trạng thái |
 |---|---|---|
@@ -22,6 +22,7 @@ Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpReque
 | `POST /api/profile/complete` | Hoàn tất Onboarding hồ sơ lần đầu | Hoạt động thật |
 | `PATCH /api/profile` & `PATCH /api/profile/:userId` | Cập nhật hồ sơ cá nhân (tên, khóa, khoa, môn học, sở thích, mục đích, bio, avatar) | Hoạt động thật |
 | `POST /api/challenge/invite` | Stub tối thiểu tạo trạng thái pending ban đầu | Cần thay bằng hệ thống Invite realtime đầy đủ |
+| `GET /api/health` | Kiểm tra Backend và kết nối database (200 / 503), dùng cho giám sát | Hoạt động thật (B1-T5) |
 
 ## 2. Phân loại lưu trữ dữ liệu hiện tại ở Frontend
 
@@ -125,7 +126,7 @@ Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpReque
 7. Cooldown 5 phút sau khi từ chối/hết hạn lời mời 3 phút và giới hạn chống spam (rate limit) thực thi ở server.
 
 ## 7. Danh sách Mock Store & File cần thay thế / nối API
-- `src/data/mockData.ts`: Đã được khôi phục đầy đủ và xác minh khớp với `server/createApp.ts` + toàn bộ test. Giữ các hằng số danh mục HUST (`HUST_SCHOOLS`, `HUST_COHORTS`, `HUST_COURSES`, `ALL_INTEREST_TAGS`, `CONNECTION_PURPOSES`, `CHALLENGE_PROMPTS`); tách `DISCOVER_PROFILES` & `INITIAL_FEED_POSTS` chỉ dùng cho Demo A ↔ B.
+- `src/data/mockData.ts`: Đã được khôi phục đầy đủ và xác minh khớp với danh mục phía server (`server/lib/profileRules.ts`, trước B1-T5 nằm trong `server/createApp.ts`) + toàn bộ test. Giữ các hằng số danh mục HUST (`HUST_SCHOOLS`, `HUST_COHORTS`, `HUST_COURSES`, `ALL_INTEREST_TAGS`, `CONNECTION_PURPOSES`, `CHALLENGE_PROMPTS`); tách `DISCOVER_PROFILES` & `INITIAL_FEED_POSTS` chỉ dùng cho Demo A ↔ B.
 - `src/utils/friendshipLogic.ts`, `src/utils/presenceInviteLogic.ts`, `src/utils/messagingLogic.ts`, `src/utils/feedLogic.ts`, `src/utils/notificationLogic.ts`, `src/utils/challengeMatchLogic.ts`: Giữ làm nguồn quy tắc nghiệp vụ/test chuẩn và chuyển nguồn dữ liệu chính trong `src/App.tsx` (khi `isDemoMode === false`) sang gọi các endpoint ở Mục 3.
 - `src/utils/profileGalleryStorage.ts`: Thay IndexedDB cho tài khoản thật bằng API upload ảnh (vẫn giữ IndexedDB cho chế độ Demo A ↔ B nếu cần).
 - `src/utils/authApi.ts`: Mở rộng thêm module service (`src/services/*.ts`) tái sử dụng `apiRequest` (đã có sẵn CSRF header và xử lý `SESSION_EXPIRED_EVENT` trên `401`).
@@ -137,7 +138,7 @@ Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpReque
 ## 9. Biến môi trường dự kiến (không chứa bí mật)
 Tham chiếu `.env.example`:
 - `APP_URL` — URL public của website (dùng tạo link xác minh email & đặt lại mật khẩu).
-- `DATABASE_URL` — Chuỗi kết nối PostgreSQL production (để trống khi chạy cục bộ bằng SQLite).
+- `DATABASE_URL` — Chuỗi kết nối PostgreSQL, **bắt buộc** (từ B1-T3 không còn SQLite; cục bộ dùng PostgreSQL Docker, xem `.env.example`).
 - `RESEND_API_KEY` — API key gửi email xác minh & quên mật khẩu (tùy chọn).
 - `EMAIL_FROM` — Địa chỉ người gửi đã xác minh trên Resend.
 - `STORAGE_BUCKET`, `STORAGE_REGION`, `STORAGE_ENDPOINT`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY`, `STORAGE_PUBLIC_BASE_URL` — Dự kiến cho Object Storage lưu ảnh hồ sơ/thư viện.
