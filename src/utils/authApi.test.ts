@@ -5,19 +5,24 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ACCOUNT_HEADER,
+  ACCOUNT_MISMATCH_EVENT,
   ApiError,
   changeAccountPassword,
   fetchAuthSession,
+  getExpectedAccountId,
   isPublicAuthEndpoint,
   loginWithUnionCredentials,
   resendVerificationEmail,
   resolveAuthUserAfterEmailVerification,
   SESSION_EXPIRED_EVENT,
+  setExpectedAccountId,
   updatePrivacySettings,
   verifyEmailToken,
   verifyEmailTokenOnce,
 } from './authApi';
 import type { AuthUser } from '../types/union';
+import { resolveDemoModeEnabled } from '../config/featureFlags';
 
 const realFetch = globalThis.fetch;
 const g = globalThis as unknown as { window?: EventTarget };
@@ -241,5 +246,81 @@ describe('F2 – xác minh email không tạo/đổi trạng thái đăng nhập
   it('/api/auth/me không xác nhận phiên ⇒ giữ nguyên, không tự tạo trạng thái từ dữ liệu khác', () => {
     assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: false, user: null }), a);
     assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: true, user: null }), a);
+  });
+});
+
+/**
+ * B1-FINAL – nhiều tab: mọi request gửi kèm id tài khoản mà giao diện đang dùng; 409 ACCOUNT_MISMATCH ⇒ sự kiện
+ * để App đồng bộ lại theo phiên thực tế.
+ */
+describe('B1-FINAL – header tài khoản và sự kiện lệch tài khoản', () => {
+  let seen: Array<Record<string, string>> = [];
+  let mismatchEvents = 0;
+  let expiredCount = 0;
+  let status = 200;
+  let body: Record<string, unknown> = { ok: true };
+  beforeEach(() => {
+    seen = [];
+    mismatchEvents = 0;
+    expiredCount = 0;
+    status = 200;
+    body = { user: { id: 'u-a' }, message: 'ok' };
+    g.window = new EventTarget();
+    g.window.addEventListener(ACCOUNT_MISMATCH_EVENT, () => { mismatchEvents += 1; });
+    g.window.addEventListener(SESSION_EXPIRED_EVENT, () => { expiredCount += 1; });
+    globalThis.fetch = (async (_u: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ ...(init?.headers as Record<string, string>) });
+      return new Response(JSON.stringify(body), { status });
+    }) as typeof fetch;
+  });
+  afterEach(() => {
+    setExpectedAccountId(null);
+    globalThis.fetch = realFetch;
+    delete g.window;
+  });
+
+  it('chưa đăng nhập ⇒ không gửi header; đã đăng nhập ⇒ gửi đúng authUser.id ở mọi request', async () => {
+    await fetchAuthSession();
+    assert.equal(seen[0][ACCOUNT_HEADER], undefined);
+    setExpectedAccountId('u-a');
+    assert.equal(getExpectedAccountId(), 'u-a');
+    await updatePrivacySettings({ showInDiscover: true, allowChallengeInvites: true, showEmailOnProfile: false });
+    await fetchAuthSession();
+    assert.equal(seen[1][ACCOUNT_HEADER], 'u-a');
+    assert.equal(seen[2][ACCOUNT_HEADER], 'u-a');
+    assert.equal(seen[1]['X-Requested-With'], 'XMLHttpRequest', 'header CSRF giữ nguyên');
+    setExpectedAccountId('u-b');
+    await fetchAuthSession();
+    assert.equal(seen[3][ACCOUNT_HEADER], 'u-b');
+  });
+
+  it('409 ACCOUNT_MISMATCH ⇒ phát sự kiện lệch tài khoản (không phải hết phiên) và ném ApiError 409', async () => {
+    setExpectedAccountId('u-a');
+    status = 409;
+    body = { error: 'Tài khoản đăng nhập trên trình duyệt này đã thay đổi (ví dụ ở một tab khác).', code: 'ACCOUNT_MISMATCH' };
+    await assert.rejects(updatePrivacySettings({ showInDiscover: false, allowChallengeInvites: true, showEmailOnProfile: false }), (err: unknown) => {
+      assert.ok(err instanceof ApiError);
+      assert.equal(err.status, 409);
+      assert.match(err.message, /tab khác/);
+      return true;
+    });
+    assert.equal(mismatchEvents, 1);
+    assert.equal(expiredCount, 0);
+  });
+
+  it('409 khác (ví dụ email đã đăng ký) ⇒ không phát sự kiện lệch tài khoản', async () => {
+    status = 409;
+    body = { error: 'Email này đã được đăng ký.', field: 'email' };
+    await assert.rejects(changeAccountPassword({ currentPassword: 'a', newPassword: 'b', confirmNewPassword: 'b' }));
+    assert.equal(mismatchEvents, 0);
+  });
+});
+
+describe('B1-FINAL – Demo A ↔ B chỉ bật ở môi trường phát triển', () => {
+  it('Vite dev (DEV = true) ⇒ bật; bản build production / môi trường không phải Vite ⇒ tắt', () => {
+    assert.equal(resolveDemoModeEnabled({ DEV: true }), true);
+    assert.equal(resolveDemoModeEnabled({ DEV: false }), false);
+    assert.equal(resolveDemoModeEnabled({}), false);
+    assert.equal(resolveDemoModeEnabled(undefined), false);
   });
 });

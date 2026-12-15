@@ -21,6 +21,7 @@ import { type AccountStore, createAccountStore } from './db.ts';
 import { type EmailService, createEmailService } from './email.ts';
 import { type ClientIpSource, configureClientIpSource } from './lib/request.ts';
 import { createSessionManager } from './lib/session.ts';
+import { createAccountMatchGuard } from './middleware/accountMatch.ts';
 import { apiNotFound, createErrorHandler } from './middleware/errorHandler.ts';
 import { type ApiLogger, consoleLogger, createRequestLogger } from './middleware/requestLog.ts';
 import { createApiSecurityHeaders } from './middleware/securityHeaders.ts';
@@ -84,6 +85,8 @@ export async function createApp(
   app.use('/api', createApiSecurityHeaders({ hsts: options?.hsts ?? false }));
   app.use(createRequestLogger(log));
   app.use(express.json({ limit: '700kb' }));
+  // B1-FINAL: thao tác ghi từ giao diện đang dùng tài khoản khác với phiên thực tế (nhiều tab) ⇒ 409.
+  app.use(createAccountMatchGuard({ sessions }));
 
   app.use(
     createAuthRouter(deps, { forgotPasswordMinResponseMs: options?.forgotPasswordMinResponseMs })

@@ -12,6 +12,8 @@ Tài liệu này ghi nhận kết quả kiểm thử tổng thể cho **UNION HU
 
 ## 1. Hướng dẫn sử dụng chế độ Demo A ↔ B
 
+> *(B1-FINAL)* Demo A ↔ B chỉ có trong môi trường phát triển (`bun run dev`); bản build production ẩn và vô hiệu hóa Demo.
+
 Chế độ **Demo A ↔ B** cho phép 1 người kiểm thử toàn bộ tương tác hai chiều ngay trên 1 trình duyệt mà **không ảnh hưởng đến dữ liệu tài khoản thật**:
 
 1. Đăng nhập tài khoản thật (hoặc tạo tài khoản `@sis.hust.edu.vn` / `@hust.edu.vn` mới và hoàn tất Onboarding).
@@ -59,6 +61,8 @@ Chế độ **Demo A ↔ B** cho phép 1 người kiểm thử toàn bộ tươn
 | ISO-08 *(B1-T8)* | Phản hồi `PATCH /api/profile` của B đến muộn sau khi B đăng xuất và A đăng nhập | Giao diện vẫn là A, không toast, không ảnh/tên của B | Trình duyệt (dev + production, phản hồi trễ 6s). Đối chứng mã b1-t7.1: giao diện chuyển thành **B** dù cookie là A | **PASS** (đã sửa) |
 | ISO-09 *(B1-T8)* | Demo ↔ tài khoản thật | Hồ sơ/bài viết thật không xuất hiện trong Demo; thao tác Demo không gọi API ghi; PostgreSQL không có dữ liệu Demo; đăng xuất khi đang ở Demo ⇒ lần đăng nhập sau vào tài khoản thật, dữ liệu Demo giữ nguyên; F5 cùng phiên vẫn giữ Demo | Trình duyệt (dev + production) | **PASS** |
 | ISO-10 *(B1-T8)* | F5 và khởi động lại trình duyệt | Giữ phiên và dữ liệu đã lưu của đúng tài khoản | Trình duyệt (đóng Chrome đúng cách) | **PASS** |
+| ISO-11 *(B1-FINAL)* | Nhiều tab: tab 2 đăng xuất rồi đăng nhập B, tab 1 (đang hiển thị A) lưu quyền riêng tư | `409 ACCOUNT_MISMATCH`, thông báo, giao diện chuyển sang B; dữ liệu A và B không đổi. Tab 2 chỉ đăng xuất ⇒ tab 1 nhận `401`, luồng hết phiên | `server/api.contract.test.ts`, `src/utils/authApi.test.ts` + trình duyệt (dev + production) | **PASS** |
+| ISO-12 *(B1-FINAL)* | Demo trên bản build production | Không có nút/thanh/chữ Demo trên mọi màn chính; snapshot Demo cũ có `enabled: true` không kích hoạt Demo; dữ liệu Demo giữ nguyên. Development vẫn dùng Demo bình thường | Trình duyệt (dev + production) | **PASS** |
 | ISO-04 | Bật Demo A ↔ B → Đổi vai → Reset Demo → Thoát Demo | Dữ liệu mẫu chỉ xuất hiện trong Demo; Reset & Thoát Demo giữ nguyên phiên thật | Kiểm chứng qua Playwright | **PASS** |
 
 ### C. Khám phá, Kết bạn & Online/Offline (Đợt 2–3, 7)

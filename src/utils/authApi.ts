@@ -25,6 +25,21 @@ export class ApiError extends Error {
 
 export const SESSION_EXPIRED_EVENT = 'union:session-expired';
 
+// B1-FINAL – nhiều tab: mọi request gửi kèm id tài khoản mà giao diện đang dùng; Backend từ chối thao tác ghi
+// (409 ACCOUNT_MISMATCH) nếu phiên thực tế thuộc tài khoản khác (tab khác đã đăng nhập tài khoản khác).
+export const ACCOUNT_HEADER = 'X-Union-Account-Id';
+export const ACCOUNT_MISMATCH_EVENT = 'union:account-mismatch';
+let expectedAccountId: string | null = null;
+
+/** App gọi mỗi khi đổi tài khoản trên giao diện (authUser.id, hoặc null khi chưa đăng nhập). */
+export function setExpectedAccountId(id: string | null): void {
+  expectedAccountId = id;
+}
+
+export function getExpectedAccountId(): string | null {
+  return expectedAccountId;
+}
+
 const PUBLIC_AUTH_ENDPOINTS = [
   '/api/auth/login',
   '/api/auth/register',
@@ -50,6 +65,7 @@ async function apiRequest<T>(
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(expectedAccountId ? { [ACCOUNT_HEADER]: expectedAccountId } : {}),
   };
 
   let response: Response;
@@ -83,6 +99,13 @@ async function apiRequest<T>(
       !isPublicAuthEndpoint(url)
     ) {
       window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+    }
+    if (
+      response.status === 409 &&
+      data.code === 'ACCOUNT_MISMATCH' &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new CustomEvent(ACCOUNT_MISMATCH_EVENT));
     }
     const msg =
       typeof data.error === 'string'

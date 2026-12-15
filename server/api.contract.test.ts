@@ -15,6 +15,7 @@
  *   K4 ở B1-T6; tất cả đã trở thành test thường.
  * - B1-T6: kiểm thử K4 (IP tin cậy), K5 (timing), K6 (transaction/đồng thời), Retry-After, cookie
  *   SameSite=Lax, CSRF/CORS, security headers (helmet), D7, che dữ liệu trong log, dọn dữ liệu hết hạn.
+ * - B1-FINAL: nhiều tab – thao tác ghi với X-Union-Account-Id khác phiên ⇒ 409 ACCOUNT_MISMATCH.
  * - B1-T7.1: xác minh email không tạo/đổi phiên (F2).
  * - B1-T7: token xác minh/đặt lại (hash, hạn, một lần, đồng thời, rollback), gửi lại, giới hạn gửi email,
  *   quên mật khẩu (không gửi thư tới email chưa đăng ký, thời gian phản hồi), APP_URL / chống giả mạo host,
@@ -2615,6 +2616,92 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
         assert.ok(!text.includes('re_contract_test_fake_key'), where);
         for (const t of tokens) assert.ok(!text.includes(t), where);
       }
+    });
+  });
+
+  describe('B1-FINAL – nhiều tab: Backend từ chối thao tác ghi khi tài khoản của giao diện khác phiên thực tế', () => {
+    const H = 'X-Union-Account-Id';
+    const userRow = async (id: string) =>
+      (await sql('SELECT full_name, bio, show_in_discover, show_email_on_profile, password_hash FROM users WHERE id = $1', [id]))[0];
+
+    it('cookie là B nhưng giao diện là A ⇒ 409 ACCOUNT_MISMATCH cho mọi thao tác ghi; dữ liệu của A và B không đổi', async () => {
+      const a = await onboardedUser();
+      const b = await onboardedUser();
+      const beforeA = await userRow(a.id);
+      const beforeB = await userRow(b.id);
+      const mismatch = { cookie: b.cookie, headers: { [H]: a.id } };
+      const writes: Array<[string, string, unknown]> = [
+        ['PATCH', '/api/profile', { ...VALID_ONBOARDING, fullName: 'Ghi Nhầm Tài Khoản', bio: 'Không được ghi vào tài khoản khác.' }],
+        ['PATCH', `/api/profile/${b.id}`, { fullName: 'Ghi Nhầm Tài Khoản' }],
+        ['PATCH', '/api/account/privacy', { showInDiscover: false, showEmailOnProfile: true }],
+        ['PATCH', `/api/account/${b.id}/privacy`, { showInDiscover: false }],
+        ['POST', '/api/profile/complete', VALID_ONBOARDING],
+        ['POST', '/api/auth/change-password', { currentPassword: STRONG_PW, newPassword: 'MatKhauMoi#2026', confirmNewPassword: 'MatKhauMoi#2026' }],
+        ['POST', '/api/auth/verify-email/resend', undefined],
+        ['POST', '/api/challenge/invite', { targetUserId: 'quang-huy' }],
+      ];
+      for (const [method, path, body] of writes) {
+        const r = await api(method, path, { ...mismatch, ...(body !== undefined ? { body } : {}) });
+        assertErrorBody(r, 409);
+        assert.equal(r.data.code, 'ACCOUNT_MISMATCH', `${method} ${path}`);
+        assert.match(r.data.error, /tab khác/);
+        assert.equal(r.setCookies.length, 0, 'không đổi cookie');
+      }
+      assert.deepEqual(await userRow(a.id), beforeA);
+      assert.deepEqual(await userRow(b.id), beforeB);
+      // Phiên B vẫn còn nguyên (không bị đăng xuất), /me vẫn là B.
+      const me = await api('GET', '/api/auth/me', { cookie: b.cookie, headers: { [H]: a.id } });
+      assert.equal(me.status, 200);
+      assert.equal(me.data.user.id, b.id);
+    });
+
+    it('header khớp phiên ⇒ hoạt động như trước; không có header (client khác) ⇒ như trước', async () => {
+      const a = await onboardedUser();
+      const ok = await api('PATCH', '/api/account/privacy', { cookie: a.cookie, headers: { [H]: a.id }, body: { showEmailOnProfile: true } });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.data.user.privacy.showEmailOnProfile, true);
+      const okSpaces = await api('PATCH', '/api/account/privacy', { cookie: a.cookie, headers: { [H]: `  ${a.id} ` }, body: { showEmailOnProfile: false } });
+      assert.equal(okSpaces.status, 200);
+      const noHeader = await api('PATCH', '/api/profile', { cookie: a.cookie, body: { bio: 'Cập nhật không kèm header tài khoản (client khác).' } });
+      assert.equal(noHeader.status, 200);
+      assert.equal(noHeader.data.user.profile.bio, 'Cập nhật không kèm header tài khoản (client khác).');
+    });
+
+    it('không có phiên ⇒ route trả 401 như trước (không phải 409); GET không bị chặn', async () => {
+      const a = await onboardedUser();
+      const r = await api('PATCH', '/api/profile', { headers: { [H]: a.id }, body: { bio: 'Không có phiên đăng nhập.' } });
+      assertErrorBody(r, 401);
+      const me = await api('GET', '/api/auth/me', { headers: { [H]: a.id } });
+      assert.equal(me.status, 200);
+      assert.equal(me.data.authenticated, false);
+    });
+
+    it('đăng nhập / đăng ký / đăng xuất / quên – đặt lại mật khẩu / xác minh email không bị chặn (tạo hoặc kết thúc phiên, không dựa vào phiên)', async () => {
+      const a = await registerUser();
+      const b = await registerUser();
+      const login = await api('POST', '/api/auth/login', { cookie: b.cookie, headers: { [H]: a.id }, body: { email: a.email, password: a.password } });
+      assert.equal(login.status, 200);
+      assert.equal(login.data.user.id, a.id);
+      const reg = await api('POST', '/api/auth/register', { cookie: b.cookie, headers: { [H]: a.id }, body: { email: nextEmail(), password: STRONG_PW, confirmPassword: STRONG_PW } });
+      assert.equal(reg.status, 201);
+      const forgot = await api('POST', '/api/auth/forgot-password', { cookie: b.cookie, headers: { [H]: a.id }, body: { email: a.email } });
+      assert.notEqual(forgot.status, 409);
+      const verify = await api('POST', '/api/auth/verify-email', { cookie: b.cookie, headers: { [H]: a.id }, body: { token: 'x'.repeat(64) } });
+      assertErrorBody(verify, 400);
+      const reset = await api('POST', '/api/auth/reset-password', { cookie: b.cookie, headers: { [H]: a.id }, body: { token: 'x'.repeat(64), newPassword: 'MatKhauMoi#2026', confirmNewPassword: 'MatKhauMoi#2026' } });
+      assertErrorBody(reset, 400);
+      const logout = await api('POST', '/api/auth/logout', { cookie: b.cookie, headers: { [H]: a.id } });
+      assert.equal(logout.status, 200);
+      assert.equal((await api('GET', '/api/auth/me', { cookie: b.cookie })).data.authenticated, false);
+    });
+
+    it('thứ tự kiểm tra giữ nguyên: JSON lỗi vẫn 400, body quá lớn vẫn 413 (trước khi so khớp tài khoản)', async () => {
+      const a = await onboardedUser();
+      const b = await onboardedUser();
+      const bad = await api('PATCH', '/api/profile', { cookie: b.cookie, headers: { [H]: a.id }, rawBody: '{"fullName":' });
+      assertErrorBody(bad, 400);
+      const big = await api('PATCH', '/api/profile', { cookie: b.cookie, headers: { [H]: a.id }, rawBody: JSON.stringify({ bio: 'x'.repeat(800 * 1024) }) });
+      assertErrorBody(big, 413);
     });
   });
 

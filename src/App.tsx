@@ -89,8 +89,10 @@ import {
 import {
   fetchAuthSession,
   logoutSession,
+  ACCOUNT_MISMATCH_EVENT,
   resolveAuthUserAfterEmailVerification,
   SESSION_EXPIRED_EVENT,
+  setExpectedAccountId,
   updateServerProfile,
 } from './utils/authApi';
 import {
@@ -527,6 +529,7 @@ export default function App() {
 
   // Hydrate Demo A & Demo B media from IndexedDB on initial mount
   useEffect(() => {
+    if (!FEATURE_FLAGS.DEMO_MODE_ENABLED) return; // B1-FINAL: Demo tắt trên production (dữ liệu giữ nguyên)
     void refreshOwnerMediaFromDb(getDemoMediaOwnerKey('demo-a'));
     void refreshOwnerMediaFromDb(getDemoMediaOwnerKey('demo-b'));
   }, [refreshOwnerMediaFromDb]);
@@ -690,6 +693,8 @@ export default function App() {
       const transition = classifyAccountTransition(previousId, nextId);
       lastAccountIdRef.current = nextId;
       accountIdRef.current = nextId;
+      // B1-FINAL: mọi request sau đây gửi kèm id tài khoản này (Backend chặn ghi nhầm tài khoản khi nhiều tab).
+      setExpectedAccountId(nextId);
       if (transition === 'none') return;
 
       resetRealAccountScopedState(resolveRealViewerId(nextUser));
@@ -846,6 +851,22 @@ export default function App() {
       window.removeEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
   }, [navigatePath, switchAccountContext]);
 
+  // B1-FINAL: tab khác đã đăng nhập tài khoản khác ⇒ Backend từ chối thao tác ghi (409 ACCOUNT_MISMATCH).
+  // Đồng bộ lại giao diện theo phiên thực tế (GET /api/auth/me) – không thực hiện thao tác thay tài khoản khác.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleAccountMismatch = () => {
+      showToast(
+        'Tài khoản đăng nhập trên trình duyệt này đã thay đổi ở một tab khác. Đã chuyển sang tài khoản đang đăng nhập; thao tác vừa rồi chưa được thực hiện.',
+        'neutral'
+      );
+      void verifyAuthSession();
+    };
+    window.addEventListener(ACCOUNT_MISMATCH_EVENT, handleAccountMismatch);
+    return () =>
+      window.removeEventListener(ACCOUNT_MISMATCH_EVENT, handleAccountMismatch);
+  }, [showToast, verifyAuthSession]);
+
   // Load per-user first-run quickstart banner preference (non-blocking, dismissible)
   useEffect(() => {
     if (typeof window === 'undefined' || !authUser?.id) {
@@ -965,7 +986,8 @@ export default function App() {
   }, [authUser, navigatePath, switchAccountContext]);
 
   // Derived Active Viewer & Isolated Store Selection (Standard vs Demo A/B)
-  const isDemoMode = demoSnapshot.enabled;
+  // B1-FINAL: Demo chỉ hoạt động khi FEATURE_FLAGS.DEMO_MODE_ENABLED (development); production luôn là tài khoản thật.
+  const isDemoMode = FEATURE_FLAGS.DEMO_MODE_ENABLED && demoSnapshot.enabled;
   const activePersona: DemoPersonaId = demoSnapshot.activePersona;
   // B1-T8: tài khoản thật dùng authUser.id (trước đây là id giả 'me'); Demo dùng 'demo-a' / 'demo-b'.
   const realViewerId = resolveRealViewerId(authUser);
@@ -2882,6 +2904,7 @@ export default function App() {
 
   // Demo Mode Controls (Strictly isolated from real account & server DB)
   const handleEnableDemoMode = useCallback(() => {
+    if (!FEATURE_FLAGS.DEMO_MODE_ENABLED) return;
     setDemoSnapshot((prev) => ({
       ...prev,
       enabled: true,
@@ -3452,7 +3475,8 @@ export default function App() {
     ]
   );
 
-  const demoBarNode = (
+  // B1-FINAL: production không hiển thị thanh/nút Demo (FEATURE_FLAGS.DEMO_MODE_ENABLED = false).
+  const demoBarNode = FEATURE_FLAGS.DEMO_MODE_ENABLED ? (
     <DemoModeBar
       isDemoMode={isDemoMode}
       activePersona={activePersona}
@@ -3476,7 +3500,7 @@ export default function App() {
       onDemoFastForwardExpire={handleDemoFastForwardExpire}
       onClearDemoCooldowns={handleClearDemoCooldowns}
     />
-  );
+  ) : null;
 
   const viewerPresenceSwitchNode = (
     <PresenceReadySwitchCard

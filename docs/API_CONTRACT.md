@@ -1,6 +1,6 @@
 # Hợp đồng API hiện tại – UNION HUST
 
-> Phạm vi: B1-T4, cập nhật B1-T5, B1-T6 (Backend Security Hardening), B1-T7 (Email Verification Foundation) và B1-T7.1 (Email Verification Fix). Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
+> Phạm vi: B1-T4, cập nhật B1-T5, B1-T6 (Backend Security Hardening), B1-T7 (Email Verification Foundation), B1-T7.1 (Email Verification Fix) và B1-FINAL (chống ghi nhầm tài khoản khi nhiều tab). Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
 > Được kiểm chứng tự động bởi `server/api.contract.test.ts` (qua `createApp`) và `server/server.integration.test.ts` (qua `server.ts` dev/production và `api/index.ts` của Vercel), chạy trong `bun run test:db`.
 > Quy ước chung (CSRF, định dạng lỗi, cookie, mã trạng thái): xem `docs/API_CONVENTIONS.md`.
 > Mục 4 liệt kê **lỗi đã biết** – đó là hành vi hiện tại nhưng **không phải hợp đồng** cần duy trì.
@@ -266,3 +266,19 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 | Frontend D2 | `401` từ `/api/auth/verify-email/resend` không phát sự kiện hết phiên | phát sự kiện hết phiên như mọi route cần đăng nhập | Đã sửa logic (không đổi giao diện) |
 
 Không đổi: đường dẫn, method, body request/response, thông báo lỗi, mã trạng thái của mọi endpoint sản phẩm; thời hạn token (xác minh 24 giờ, đặt lại 30 phút) và phiên (7 ngày); regex email HUST; người dùng chưa xác minh email vẫn dùng mọi chức năng (`requireVerifiedEmail` đã có nhưng **chưa gắn** vào route nào – `docs/API_CONVENTIONS.md` mục 9).
+
+## 7. Thay đổi hợp đồng ở B1-FINAL
+
+| Thay đổi | Trước | Sau | Ảnh hưởng Frontend |
+|---|---|---|---|
+| Header `X-Union-Account-Id` (tùy chọn) trên request | – | Frontend gửi id tài khoản mà giao diện đang dùng (`authUser.id`) ở mọi request khi đã đăng nhập | `src/utils/authApi.ts` tự gửi |
+| Thao tác ghi (`POST/PUT/PATCH/DELETE`) khi header khác tài khoản của phiên thực tế (ví dụ tab khác đã đăng nhập tài khoản khác) | thực hiện trên tài khoản của **phiên** (ghi nhầm tài khoản) | `409 { error, code: "ACCOUNT_MISMATCH" }`, không thực hiện, không đổi cookie | Hiện thông báo và đồng bộ lại theo `GET /api/auth/me` |
+
+- Không áp dụng cho:
+  - `/api/auth/login`, `/api/auth/register`, `/api/auth/logout`, `/api/auth/forgot-password`, `/api/auth/reset-password`, `/api/auth/verify-email` (tạo hoặc kết thúc phiên, hoặc không dựa vào phiên);
+  - request không kèm header (client khác – hành vi như trước);
+  - request không có phiên hợp lệ (route trả `401` như trước);
+  - `GET`.
+- Thứ tự giữ nguyên: JSON lỗi ⇒ `400`, body quá lớn ⇒ `413` được trả trước khi so khớp tài khoản.
+- Kiểm thử: `server/api.contract.test.ts` (describe "B1-FINAL – nhiều tab"), `src/utils/authApi.test.ts`.
+- Không đổi: đường dẫn, method, body và mã trạng thái của mọi endpoint khi header khớp hoặc không có header.

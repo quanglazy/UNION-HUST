@@ -75,6 +75,11 @@ Header tùy chỉnh buộc trình duyệt gửi preflight khi khác nguồn, và
 
 - Người dùng chỉ đọc/sửa dữ liệu của chính mình. Truy cập tài khoản khác ⇒ `403` với **cùng** thông báo, dù id có tồn tại hay không (không cho dò id).
 - Chưa có endpoint nào trả dữ liệu người dùng khác. Khi có (B2+), dữ liệu công khai phải tôn trọng `privacy` (ẩn email nếu `showEmailOnProfile = false`, ẩn khỏi Khám phá nếu `showInDiscover = false`…).
+- **Nhiều tab (B1-FINAL, `server/middleware/accountMatch.ts`):**
+  - Frontend gửi `X-Union-Account-Id: <authUser.id>`;
+  - thao tác ghi mà phiên thực tế thuộc tài khoản khác ⇒ `409 { error, code: "ACCOUNT_MISMATCH" }` (chi tiết: `API_CONTRACT.md` mục 7);
+  - API ghi mới **tự động** được bảo vệ (middleware chạy trước mọi route), không cần thêm gì;
+  - endpoint mới tạo/kết thúc phiên phải được thêm vào `ACCOUNT_MATCH_EXEMPT_PATHS`.
 - Tính năng xã hội **không** bị khóa khi chưa xác minh email (quyết định đã duyệt).
 - `requireVerifiedEmail` (B1-T7, `server/middleware/requireVerifiedEmail.ts`) – **chuẩn cho API mới khi có quyết định khóa** (hiện **chưa** gắn vào route nào):
   - Đọc phiên từ cookie → bảng `sessions` → dòng `users` **từ PostgreSQL ở mỗi request**; không tin giá trị nào client gửi (body, header, trạng thái trình duyệt).
@@ -103,7 +108,7 @@ Header tùy chỉnh buộc trình duyệt gửi preflight khi khác nguồn, và
 | `401` | Cần đăng nhập; sai email/mật khẩu khi đăng nhập |
 | `403` | Thiếu/sai header chống CSRF; Origin không hợp lệ; `Sec-Fetch-Site: cross-site` (B1-T6); truy cập tài khoản khác |
 | `404` | Route `/api` không tồn tại hoặc sai method (B1-T5, mọi điểm khởi chạy); không tìm thấy tài nguyên (`POST /api/challenge/invite`) |
-| `409` | Xung đột: email đã đăng ký |
+| `409` | Xung đột: email đã đăng ký; *(B1-FINAL)* `code: "ACCOUNT_MISMATCH"` – giao diện đang dùng tài khoản khác với phiên thực tế (nhiều tab) |
 | `413` | Body vượt 700kb (B1-T5) |
 | `415` | Body dùng bảng mã ký tự hoặc kiểu nén không hỗ trợ (B1-T6) |
 | `429` | Vượt giới hạn tần suất; thông báo nêu số phút cần chờ; header `Retry-After` = số giây chờ thực tế (B1-T6) |

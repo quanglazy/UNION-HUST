@@ -64,6 +64,7 @@ import { filterFeedPosts } from '../../utils/unionLogic';
 import { LightboxPhotoItem, PhotoLightboxModal } from './PhotoLightboxModal';
 import { PresenceBadge } from './PresenceBadge';
 import { SafeImage } from './SafeImage';
+import { FEATURE_FLAGS } from '../../config/featureFlags';
 
 interface CommunityFeedScreenProps {
   posts: FeedPost[];
@@ -336,7 +337,10 @@ export const CommunityFeedScreen: React.FC<CommunityFeedScreenProps> = ({
           </p>
           <p className="text-xs text-[#747B91]">
             {posts.length === 0
-              ? 'Hãy đăng lời rủ học nhóm, thể thao hoặc sở thích đầu tiên — hoặc bật chế độ Demo A ↔ B để xem thử bảng tin mẫu.'
+              ? FEATURE_FLAGS.DEMO_MODE_ENABLED
+                ? 'Hãy đăng lời rủ học nhóm, thể thao hoặc sở thích đầu tiên — hoặc bật chế độ Demo A ↔ B để xem thử bảng tin mẫu.'
+                : // B1-FINAL: production không có Demo ⇒ không gợi ý bật Demo.
+                  'Hãy đăng lời rủ học nhóm, thể thao hoặc sở thích đầu tiên.'
               : 'Bạn có thể xóa bộ lọc hoặc đăng một lời rủ mới để tìm bạn HUST cùng sở thích.'}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
