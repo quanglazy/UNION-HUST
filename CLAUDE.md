@@ -75,3 +75,16 @@ bun run build                                     # build production
 - [`docs/DEVELOPMENT_PROGRESS.md`](docs/DEVELOPMENT_PROGRESS.md): tiến độ, commit/tag, kết quả kiểm thử, hạn chế.
 - [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md) / [`docs/API_CONVENTIONS.md`](docs/API_CONVENTIONS.md): khi có thay đổi hợp đồng API.
 - [`README.md`](README.md): khi đổi cách cài đặt, chạy hoặc trạng thái dự án.
+
+## Tiết kiệm token (áp dụng từ các nhiệm vụ sau B1)
+
+- Chỉ đọc file/đoạn code liên quan trực tiếp; tìm từ khóa (Grep) trước khi đọc file lớn; không đọc lại toàn bộ dự án.
+- Nhiệm vụ đơn giản: không phân tích/lập kế hoạch dài. Tận dụng mã nguồn và helper hiện có; không refactor/tối ưu ngoài phạm vi.
+- Khi phát triển: ưu tiên chạy test liên quan. Cuối mỗi giai đoạn: chạy toàn bộ test, `lint` (TypeScript) và `build`.
+- Chỉ đọc kết quả tổng hợp và log lỗi, không đưa log dài vào context.
+- Kiểm thử trình duyệt: chức năng liên quan trong lúc làm; kiểm thử tổng thể khi kết thúc giai đoạn.
+- Một agent là đủ thì không dùng nhiều subagent/agent team.
+- Không đánh đổi tính chính xác, an toàn dữ liệu, bảo mật thiết yếu hoặc UI/UX đã nghiệm thu để tiết kiệm token.
+- Không push GitHub/deploy khi chưa được phép.
+- Sau mỗi nhiệm vụ: cập nhật ngắn gọn `docs/DEVELOPMENT_PROGRESS.md`, không lặp lại nội dung tài liệu đã có.
+- **Báo cáo gồm đúng 5 mục:** (1) công việc đã hoàn thành; (2) file thay đổi; (3) kết quả kiểm thử; (4) lỗi và hạn chế còn tồn tại; (5) git commit và nhiệm vụ tiếp theo.

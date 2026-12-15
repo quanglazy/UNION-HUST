@@ -93,3 +93,7 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 | L12 | NOT TESTED: Safari, Firefox, thiết bị di động, Vercel, PostgreSQL cloud, Resend thật | B4 |
 
 Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6, R5): xem `docs/API_CONTRACT.md` mục 4.
+
+## Quy tắc làm việc tiết kiệm token
+
+Đã thêm mục "Tiết kiệm token" và định dạng báo cáo 5 mục vào `CLAUDE.md`. Chỉ thay đổi tài liệu, không đổi mã nguồn nên chưa chạy lại test.
