@@ -159,7 +159,7 @@ Chạy bằng `bun run <lệnh>` (hoặc `npm run <lệnh>`). Tham số thêm đ
 | `db:migrate:create -- <ten-migration>` | Tạo file migration mới từ mẫu (không kết nối database). |
 | `test` | Chạy `test:unit` rồi `test:db`. |
 | `test:unit` | Kiểm thử đơn vị (không cần database). |
-| `test:db` | Kiểm thử migration, runtime PostgreSQL và E2E xác thực (cần `db:up`). Chạy **tuần tự** (`--test-concurrency=1`). **Xóa sạch database kiểm thử.** |
+| `test:db` | Kiểm thử migration, runtime PostgreSQL, E2E xác thực và API contract (cần `db:up`). Chạy **tuần tự** (`--test-concurrency=1`). **Xóa sạch database kiểm thử.** |
 
 Tùy chọn: `--target=dev|test`, `--count=N`, `--all`, `--allow-remote --confirm-database=<tên>`, `--allow-destructive`.
 

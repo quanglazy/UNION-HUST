@@ -7,7 +7,7 @@ Toàn bộ các route mutation yêu cầu header `X-Requested-With: XMLHttpReque
 
 | Method & Endpoint | Chức năng | Trạng thái |
 |---|---|---|
-| `GET /api/auth/capabilities` | Trả về trạng thái cấu hình email & DB provider (`sqlite` / `postgresql`) | Hoạt động thật |
+| `GET /api/auth/capabilities` | Trả về trạng thái cấu hình email & DB provider (`postgresql`) | Hoạt động thật |
 | `GET /api/auth/me` | Kiểm tra phiên đăng nhập hiện tại và trả về `AuthUser` | Hoạt động thật |
 | `POST /api/auth/register` | Đăng ký bằng email HUST + băm mật khẩu `scrypt` + rate limit | Hoạt động thật |
 | `POST /api/auth/login` | Đăng nhập, cấp session cookie `HttpOnly` + rate limit | Hoạt động thật |
