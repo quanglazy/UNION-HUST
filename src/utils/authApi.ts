@@ -58,7 +58,7 @@ export function isPublicAuthEndpoint(url: string): boolean {
   return PUBLIC_AUTH_ENDPOINTS.includes(path);
 }
 
-async function apiRequest<T>(
+export async function apiRequest<T>(
   url: string,
   options: RequestInit = {}
 ): Promise<T> {

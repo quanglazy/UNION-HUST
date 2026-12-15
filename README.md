@@ -11,7 +11,8 @@ Website kết nối bạn bè sinh viên Đại học Bách khoa Hà Nội (HUST
   - Bảo mật cơ bản: cookie `HttpOnly; Secure; SameSite=Lax`, CSRF header, rate limit, helmet.
   - Chống ghi nhầm tài khoản khi mở nhiều tab.
 - **Định danh**: tài khoản thật dùng `authUser.id` (id do Backend cấp); state được tách riêng theo từng tài khoản.
-- **Phần xã hội** (Khám phá, Kết bạn, Online/Offline, Thử thách 3 phút, Tin nhắn, Bảng tin, Thông báo): hiện vẫn chạy bằng state cục bộ trên trình duyệt. Sẽ được nối Backend ở **B2–B3**.
+- **Đã nối Backend (B2):** Khám phá và hồ sơ người dùng thật, Kết bạn, Chặn, Thông báo kết bạn, Online/Offline (PostgreSQL). Sau khi cập nhật mã, chạy `bun run db:migrate` để có các bảng xã hội.
+- **Còn là state cục bộ trên trình duyệt:** Thử thách 3 phút, Tin nhắn, Bảng tin (sẽ nối ở **B3**).
 - **Demo A ↔ B** (mô phỏng hai tài khoản trên một trình duyệt):
   - chỉ có trong môi trường phát triển (`bun run dev`);
   - bản build production ẩn và vô hiệu hóa Demo (mã nguồn và dữ liệu Demo được giữ nguyên).
@@ -73,7 +74,7 @@ Dữ liệu Demo chỉ nằm trong `localStorage` và IndexedDB của trình duy
 | Giai đoạn | Nội dung | Trạng thái |
 |---|---|---|
 | B1 | Nền tảng Backend | ✅ Hoàn thành (tag `b1-complete`) |
-| B2 | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | Chưa bắt đầu |
+| B2 | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ Hoàn thành (`b2-complete`, chờ nghiệm thu) |
 | B3 | Thử thách 3 phút, Tin nhắn, Bảng tin, lưu trữ hình ảnh thật | Chưa bắt đầu |
 | B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
 

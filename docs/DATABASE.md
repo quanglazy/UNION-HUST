@@ -101,7 +101,9 @@ Không có khóa ngoại (khóa có thể là IP).
 users 1 ──< sessions      (xóa user ⇒ xóa mọi phiên)
 users 1 ──< auth_tokens   (xóa user ⇒ xóa mọi token)
 auth_rate_limits          (độc lập)
+users 1 ──< friend_requests (sender_id, receiver_id) · friendships (user_a < user_b) · user_blocks · notifications (recipient_id) · user_presence
 ```
+(Bảng xã hội: B2, xóa user ⇒ xóa toàn bộ dữ liệu xã hội liên quan.)
 
 ### 3.6. Đối chiếu SQLite ↔ PostgreSQL (phục vụ chuyển dữ liệu nếu cần)
 
@@ -120,6 +122,7 @@ Cùng tên bảng, tên cột và ý nghĩa. Khác biệt kiểu: cột cờ (`e
 | Migration | Nội dung | Down |
 |---|---|---|
 | `20261214180000000_auth-baseline` | 4 bảng tài khoản, đúng như schema cũ. | Xóa 4 bảng (**mất dữ liệu**). |
+| `20261215090000000_social-foundation` | **B2:** 5 bảng xã hội `friend_requests`, `friendships`, `user_blocks`, `notifications`, `user_presence` (khóa ngoại `users(id)` ON DELETE CASCADE; chỉ mục duy nhất "pending" theo `pair_key`; `UNIQUE(recipient_id, dedupe_key)`). Schema mong đợi: `server/database/schema/socialSchema.ts`, đã đưa vào readiness. | Xóa 5 bảng (**mất dữ liệu**, chỉ database `_test`). |
 | `20261214180100000_sessions-expires-at-index` | Index `idx_sessions_expires_at` cho câu lệnh dọn phiên hết hạn chạy mỗi lần đăng nhập. | Xóa index (giữ dữ liệu). |
 
 **Dọn dữ liệu xác thực hết hạn (B1-T6, không đổi schema):** mỗi lần tạo phiên (đăng ký/đăng nhập), `PostgresAccountStore` xóa: phiên có `expires_at` < hiện tại (như trước); `auth_tokens` có `expires_at` < hiện tại (không còn dùng được); `auth_rate_limits` có `blocked_until` ≤ hiện tại **và** `window_start` cũ hơn 24 giờ (tương đương "chưa có dòng" với mọi cửa sổ ≤ 24 giờ). Không xóa user, phiên/token còn hiệu lực hay bộ đếm đang có tác dụng. Không có worker hay lịch chạy riêng.

@@ -230,7 +230,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     );
   });
 
-  test('database trống: up tạo đủ 4 bảng, ghi nhận đủ migration, schema khớp', async () => {
+  test('database trống: up tạo đủ 4 bảng auth + 5 bảng xã hội, ghi nhận đủ migration, schema khớp', async () => {
     await resetTestDatabase();
     const ran = await migrateUp();
     assert.deepEqual(ran, MIGRATIONS);
@@ -238,8 +238,13 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     assert.deepEqual(await publicTables(), [
       'auth_rate_limits',
       'auth_tokens',
+      'friend_requests',
+      'friendships',
+      'notifications',
       'pgmigrations',
       'sessions',
+      'user_blocks',
+      'user_presence',
       'users',
     ]);
     const status = await getMigrationStatus(client);
@@ -277,7 +282,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
       'SELECT name, count(*) FROM pgmigrations GROUP BY name HAVING count(*) > 1'
     );
     assert.equal(dup.rowCount, 0);
-    assert.equal((await publicTables()).length, 5);
+    assert.equal((await publicTables()).length, 10);
     assert.deepEqual(await snapshotData(), before);
     assert.equal(before.users.length, 2);
   });
@@ -406,6 +411,18 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     await seedSampleData(store);
     await store.close();
     const before = await snapshotData();
+
+    // B2: lùi migration xã hội: chỉ mất 5 bảng xã hội, bảng auth và dữ liệu còn nguyên.
+    assert.deepEqual(await migrateDown(), [MIGRATIONS[2]]);
+    assert.deepEqual(await appliedMigrations(), [MIGRATIONS[0], MIGRATIONS[1]]);
+    assert.deepEqual(await publicTables(), [
+      'auth_rate_limits',
+      'auth_tokens',
+      'pgmigrations',
+      'sessions',
+      'users',
+    ]);
+    assert.deepEqual(await snapshotData(), before);
 
     // Lùi migration index: chỉ mất index, dữ liệu còn nguyên.
     assert.deepEqual(await migrateDown(), [MIGRATIONS[1]]);

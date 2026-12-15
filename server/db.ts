@@ -251,6 +251,12 @@ export function supportsHealthProbe(
   return typeof (store as Partial<DatabaseHealthProbe>).ping === 'function';
 }
 
+/** B2: lấy pool của store PostgreSQL (store giả trong kiểm thử không có ⇒ không có tính năng xã hội). */
+export function getStorePool(store: AccountStore): pg.Pool | null {
+  const candidate = store as Partial<{ getPool(): pg.Pool }>;
+  return typeof candidate.getPool === "function" ? candidate.getPool() : null;
+}
+
 class PostgresAccountStore implements AccountStore, DatabaseHealthProbe {
   readonly provider = 'postgresql' as const;
   private readonly pool: pg.Pool;
@@ -271,6 +277,11 @@ class PostgresAccountStore implements AccountStore, DatabaseHealthProbe {
     this.pool.on('error', (err) => {
       console.error(`[db] Kết nối PostgreSQL rảnh gặp lỗi: ${describeDatabaseError(err)}`);
     });
+  }
+
+  /** B2: pool dùng chung cho SocialStore (cùng kết nối, không mở thêm pool). */
+  getPool(): pg.Pool {
+    return this.pool;
   }
 
   /** Mô tả an toàn (không mật khẩu) của database đang dùng, để ghi log khi khởi động. */

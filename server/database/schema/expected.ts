@@ -6,13 +6,16 @@
  */
 import type { SchemaSpec } from '../schemaCheck.ts';
 import { AUTH_BASELINE_SCHEMA, AUTH_TABLES } from './authBaseline.ts';
+import { SOCIAL_SCHEMA, SOCIAL_TABLES } from './socialSchema.ts';
 
-export const TRACKED_TABLES: readonly string[] = [...AUTH_TABLES];
+export const TRACKED_TABLES: readonly string[] = [...AUTH_TABLES, ...SOCIAL_TABLES];
 
 const baselineSessions = AUTH_BASELINE_SCHEMA.sessions;
 
 export const EXPECTED_SCHEMA: SchemaSpec = {
   ...AUTH_BASELINE_SCHEMA,
+  // 20261215090000000_social-foundation
+  ...SOCIAL_SCHEMA,
   // 20261214180100000_sessions-expires-at-index
   sessions: {
     ...baselineSessions,

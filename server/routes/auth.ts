@@ -59,7 +59,7 @@ function setRetryAfter(res: Response, retryAfterSec: number) {
 }
 
 export function createAuthRouter(
-  { store, sessions, email: mailer }: RouteDeps,
+  { store, sessions, email: mailer, social }: RouteDeps,
   options: AuthRouterOptions = {}
 ): Router {
   const router = express.Router();
@@ -279,6 +279,11 @@ export function createAuthRouter(
   // Logout (invalidates DB session + clears cookie)
   router.post('/api/auth/logout', verifyMutationCsrf, async (req, res, next) => {
     try {
+      // B2: hiện Offline ngay khi đăng xuất (best-effort, không làm hỏng đăng xuất).
+      if (social) {
+        const current = await sessions.getAuthenticatedSession(req).catch(() => null);
+        if (current) await social.markOffline(current.user.id).catch(() => undefined);
+      }
       // Hủy phiên của mọi giá trị union_session gửi lên (kể cả cookie kiểu cũ trước B1-T6).
       await sessions.revokeRequestSessions(req);
       clearSessionCookie(res);

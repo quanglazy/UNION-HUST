@@ -96,6 +96,29 @@ import {
   updateServerProfile,
 } from './utils/authApi';
 import {
+  fetchDiscover,
+  fetchSocialSync,
+  heartbeatApi,
+  lookupProfiles,
+  markAllNotificationsReadApi,
+  markNotificationReadApi,
+  blockUserApi,
+  unblockUserApi,
+  respondFriendRequestApi,
+  sendFriendRequestApi,
+  setPresenceApi,
+  type SocialActionResult,
+} from './utils/socialApi';
+import {
+  friendshipStateFromSnapshot,
+  mergeServerNotifications,
+  mergeServerPresence,
+  missingProfileIds,
+  SERVER_NOTIFICATION_TYPES,
+  serverProfileToStudentProfile,
+  type SocialSnapshot,
+} from './utils/socialLogic';
+import {
   applySameAccountUpdate,
   classifyAccountTransition,
   isOwnAccountId,
@@ -552,6 +575,18 @@ export default function App() {
   >([]);
   const [isNotificationCenterOpen, setIsNotificationCenterOpen] =
     useState(false);
+  // B2: hồ sơ người dùng thật từ Backend (Khám phá + bộ nhớ đệm hồ sơ bạn bè / người gửi lời mời). Không dùng hồ sơ mẫu.
+  const [serverDiscover, setServerDiscover] = useState<{
+    profiles: StudentProfile[];
+    total: number;
+  }>({ profiles: [], total: 0 });
+  const [socialProfiles, setSocialProfiles] = useState<
+    Record<string, StudentProfile>
+  >({});
+  const socialProfilesRef = useRef<Record<string, StudentProfile>>({});
+  socialProfilesRef.current = socialProfiles;
+  const discoverIdsRef = useRef<string[]>([]);
+  discoverIdsRef.current = serverDiscover.profiles.map((p) => p.id);
 
   // Solution 1 – 3-Minute Challenge (Friend-only: direct partner vs random among friends)
   const [challengeMode, setChallengeMode] = useState<ChallengeMode>(() => {
@@ -669,6 +704,8 @@ export default function App() {
     setActionErrorById({});
     setStandardFeedPosts(createInitialStandardFeedPosts());
     setStandardAppNotifications([]);
+    setServerDiscover({ profiles: [], total: 0 });
+    setSocialProfiles({});
     setFocusedFeedPostId(null);
     setIsNotificationCenterOpen(false);
     setStandardMessagingState(createInitialStandardMessagingState());
@@ -1159,7 +1196,7 @@ export default function App() {
   );
 
   const activeDiscoverPool = useMemo(() => {
-    if (!isDemoMode) return DISCOVER_PROFILES;
+    if (!isDemoMode) return serverDiscover.profiles;
     const counterpartId: DemoPersonaId =
       activePersona === 'demo-a' ? 'demo-b' : 'demo-a';
     const counterpart =
@@ -1174,6 +1211,7 @@ export default function App() {
     resolvedDemoProfileA,
     resolvedDemoProfileB,
     getPrivacyForUserId,
+    serverDiscover.profiles,
   ]);
 
   const activeProfilesById = useMemo(() => {
@@ -1185,9 +1223,20 @@ export default function App() {
     if (!isDemoMode) {
       map[realViewerId] = resolvedRealProfile;
     }
-    DISCOVER_PROFILES.forEach((p) => {
-      map[p.id] = p;
-    });
+    if (isDemoMode) {
+      DISCOVER_PROFILES.forEach((p) => {
+        map[p.id] = p;
+      });
+    } else {
+      // B2: tài khoản thật chỉ thấy hồ sơ thật do Backend trả về.
+      Object.values(socialProfiles).forEach((p) => {
+        map[p.id] = p;
+      });
+      serverDiscover.profiles.forEach((p) => {
+        map[p.id] = p;
+      });
+      map[realViewerId] = resolvedRealProfile;
+    }
     return map;
   }, [
     isDemoMode,
@@ -1195,6 +1244,8 @@ export default function App() {
     resolvedRealProfile,
     resolvedDemoProfileA,
     resolvedDemoProfileB,
+    socialProfiles,
+    serverDiscover.profiles,
   ]);
 
   const excludedDiscoverIds = useMemo(
@@ -1471,6 +1522,169 @@ export default function App() {
     },
     [updateActiveAppNotifications]
   );
+
+  // ---------- B2: đồng bộ xã hội của tài khoản thật với Backend (polling + heartbeat, tương thích Vercel) ----------
+  const applySocialSnapshot = useCallback(
+    (snapshot: SocialSnapshot, forAccountId: string) => {
+      // Bỏ qua phản hồi đến muộn của tài khoản khác (đổi tài khoản / đăng xuất trong lúc chờ).
+      if (accountIdRef.current !== forAccountId) return;
+      setStandardFriendshipState(friendshipStateFromSnapshot(snapshot));
+      setStandardAppNotifications((prev) =>
+        mergeServerNotifications(prev, snapshot.notifications)
+      );
+      setStandardRealtimeState((prev) => ({
+        ...prev,
+        presenceByUserId: mergeServerPresence(
+          prev.presenceByUserId,
+          snapshot.presence
+        ),
+      }));
+      const missing = missingProfileIds(
+        snapshot.profileIds,
+        socialProfilesRef.current,
+        forAccountId
+      );
+      if (missing.length > 0) {
+        void lookupProfiles(missing)
+          .then((list) => {
+            if (accountIdRef.current !== forAccountId) return;
+            setSocialProfiles((prev) => {
+              const next = { ...prev };
+              list.forEach((p) => {
+                next[p.id] = serverProfileToStudentProfile(p);
+              });
+              return next;
+            });
+          })
+          .catch(() => undefined);
+      }
+    },
+    []
+  );
+
+  /** Thao tác ghi cần chờ kết quả (gửi / chấp nhận / từ chối / hủy lời mời): áp dụng ảnh chụp mới của Backend. */
+  const runSocialWrite = useCallback(
+    async (work: () => Promise<SocialActionResult>) => {
+      const accountId = accountIdRef.current;
+      if (!accountId) return null;
+      const result = await work();
+      applySocialSnapshot(result.snapshot, accountId);
+      return result;
+    },
+    [applySocialSnapshot]
+  );
+
+  /** Thao tác ghi đã cập nhật giao diện ngay (chặn, đọc thông báo, đổi trạng thái): lỗi ⇒ báo và đồng bộ lại từ Backend. */
+  const fireSocialWrite = useCallback(
+    (work: () => Promise<SocialActionResult | { presence: unknown }>) => {
+      const accountId = accountIdRef.current;
+      if (!accountId) return;
+      work()
+        .then((result) => {
+          if ('snapshot' in result) applySocialSnapshot(result.snapshot, accountId);
+        })
+        .catch((err) => {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : 'Không thể đồng bộ với máy chủ. Vui lòng thử lại.',
+            'error'
+          );
+          fetchSocialSync(discoverIdsRef.current)
+            .then((snap) => applySocialSnapshot(snap, accountId))
+            .catch(() => undefined);
+        });
+    },
+    [applySocialSnapshot, showToast]
+  );
+
+  // Heartbeat (30 giây) + đồng bộ (15 giây). Chỉ khi đã hoàn thiện hồ sơ; dừng khi đăng xuất / đổi tài khoản.
+  useEffect(() => {
+    if (!authUser?.id || !authUser.profileCompleted) return;
+    const accountId = authUser.id;
+    let cancelled = false;
+    const sync = async () => {
+      try {
+        const snap = await fetchSocialSync(discoverIdsRef.current);
+        if (!cancelled) applySocialSnapshot(snap, accountId);
+      } catch {
+        // Mất mạng / máy chủ tạm lỗi: giữ dữ liệu đang hiển thị, thử lại ở lượt sau.
+      }
+    };
+    const beat = async () => {
+      try {
+        await heartbeatApi();
+      } catch {
+        // như trên
+      }
+    };
+    void beat().then(sync);
+    const syncTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void sync();
+    }, 15000);
+    const beatTimer = window.setInterval(() => void beat(), 30000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void beat().then(sync);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(syncTimer);
+      window.clearInterval(beatTimer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authUser?.id, authUser?.profileCompleted, applySocialSnapshot]);
+
+  // Khám phá thật: tải lại khi đổi bộ lọc, khi có thay đổi chặn, và định kỳ 60 giây khi đang ở màn Khám phá.
+  const onDiscoverScreen = currentScreen === 'screen04';
+  const blockCount = standardFriendshipState.blocks.length;
+  useEffect(() => {
+    if (isDemoMode || !authUser?.id || !authUser.profileCompleted) return;
+    const accountId = authUser.id;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetchDiscover({
+          faculty: discoverFilter.faculty,
+          interest: discoverFilter.interest,
+        });
+        if (cancelled || accountIdRef.current !== accountId) return;
+        setServerDiscover({
+          profiles: res.profiles.map(serverProfileToStudentProfile),
+          total: res.total,
+        });
+        setStandardRealtimeState((prev) => ({
+          ...prev,
+          presenceByUserId: mergeServerPresence(
+            prev.presenceByUserId,
+            Object.fromEntries(res.profiles.map((p) => [p.id, p.presence]))
+          ),
+        }));
+      } catch {
+        // giữ danh sách hiện tại
+      }
+    };
+    void load();
+    const timer = onDiscoverScreen
+      ? window.setInterval(() => {
+          if (document.visibilityState === 'visible') void load();
+        }, 60000)
+      : undefined;
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [
+    isDemoMode,
+    authUser?.id,
+    authUser?.profileCompleted,
+    discoverFilter.faculty,
+    discoverFilter.interest,
+    onDiscoverScreen,
+    blockCount,
+  ]);
 
   // Redirect legacy /spaces URL cleanly when Shared Spaces feature flag is disabled
   useEffect(() => {
@@ -1949,12 +2163,19 @@ export default function App() {
         if (result.message) {
           showToast(result.message, 'neutral');
         }
+        // B2: trạng thái của chính tài khoản thật được lưu ở Backend (giữ sau F5 / đăng nhập lại).
+        if (!isDemoMode && targetUserId === activeViewerId) {
+          fireSocialWrite(() => setPresenceApi(preset));
+        }
       }
     },
     [
       activeProfilesById,
       activeRealtimeState,
+      activeViewerId,
       activeViewerProfile.name,
+      fireSocialWrite,
+      isDemoMode,
       showToast,
       updateActiveRealtimeState,
     ]
@@ -2677,6 +2898,30 @@ export default function App() {
       });
       setBusyActionKey(`send:${profile.id}`);
 
+      if (!isDemoMode) {
+        // B2: tài khoản thật – Backend (PostgreSQL) là nguồn dữ liệu; thông báo cho người nhận do Backend tạo.
+        void (async () => {
+          try {
+            const res = await runSocialWrite(() =>
+              sendFriendRequestApi(profile.id)
+            );
+            if (res) {
+              showToast(
+                res.message || `Đã gửi lời mời kết bạn tới ${profile.name}.`,
+                'success'
+              );
+            }
+          } catch (err) {
+            const text = err instanceof Error ? err.message : 'Không thể gửi lời mời kết bạn. Vui lòng thử lại.';
+            setActionErrorById((prev) => ({ ...prev, [profile.id]: text }));
+            showToast(text, 'error');
+          } finally {
+            setBusyActionKey(null);
+          }
+        })();
+        return;
+      }
+
       const result = sendFriendRequest(
         activeFriendshipState,
         activeViewerId,
@@ -2726,7 +2971,9 @@ export default function App() {
       activeViewerProfile.name,
       busyActionKey,
       emitAppNotification,
+      isDemoMode,
       isOffline,
+      runSocialWrite,
       showToast,
       updateActiveFriendshipState,
     ]
@@ -2745,6 +2992,33 @@ export default function App() {
       const sender = activeProfilesById[request.senderId];
       const senderName = sender?.name || 'sinh viên HUST';
       setBusyActionKey(`accept:${request.id}`);
+
+      if (!isDemoMode) {
+        void (async () => {
+          try {
+            const res = await runSocialWrite(() =>
+              respondFriendRequestApi(request.id, 'accept')
+            );
+            if (res) {
+              const sharedTopic = sender?.interests[0] || 'sở thích chung';
+              updateActiveMessagingState((prev) =>
+                ensureConversationIcebreaker(
+                  prev,
+                  activeViewerId,
+                  request.senderId,
+                  `Bạn và ${senderName} vừa kết bạn! Cùng mở lời về chủ đề ${sharedTopic} nhé.`
+                )
+              );
+              showToast(res.message, 'success');
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Không thể chấp nhận lời mời. Vui lòng thử lại.', 'error');
+          } finally {
+            setBusyActionKey(null);
+          }
+        })();
+        return;
+      }
 
       const result = acceptFriendRequest(
         activeFriendshipState,
@@ -2803,6 +3077,7 @@ export default function App() {
       emitAppNotification,
       isDemoMode,
       isOffline,
+      runSocialWrite,
       showToast,
       updateActiveFriendshipState,
       updateActiveMessagingState,
@@ -2822,6 +3097,22 @@ export default function App() {
       const senderName =
         activeProfilesById[request.senderId]?.name || 'sinh viên HUST';
       setBusyActionKey(`decline:${request.id}`);
+
+      if (!isDemoMode) {
+        void (async () => {
+          try {
+            const res = await runSocialWrite(() =>
+              respondFriendRequestApi(request.id, 'decline')
+            );
+            if (res) showToast(res.message, 'neutral');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Không thể từ chối lời mời. Vui lòng thử lại.', 'error');
+          } finally {
+            setBusyActionKey(null);
+          }
+        })();
+        return;
+      }
 
       const result = declineFriendRequest(
         activeFriendshipState,
@@ -2850,7 +3141,9 @@ export default function App() {
       activeViewerId,
       activeViewerProfile.name,
       busyActionKey,
+      isDemoMode,
       isOffline,
+      runSocialWrite,
       showToast,
       updateActiveFriendshipState,
     ]
@@ -2869,6 +3162,22 @@ export default function App() {
       const receiverName =
         activeProfilesById[request.receiverId]?.name || 'sinh viên HUST';
       setBusyActionKey(`cancel:${request.id}`);
+
+      if (!isDemoMode) {
+        void (async () => {
+          try {
+            const res = await runSocialWrite(() =>
+              respondFriendRequestApi(request.id, 'cancel')
+            );
+            if (res) showToast(res.message, 'neutral');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Không thể hủy lời mời. Vui lòng thử lại.', 'error');
+          } finally {
+            setBusyActionKey(null);
+          }
+        })();
+        return;
+      }
 
       const result = cancelFriendRequest(
         activeFriendshipState,
@@ -2896,7 +3205,9 @@ export default function App() {
       activeProfilesById,
       activeViewerId,
       busyActionKey,
+      isDemoMode,
       isOffline,
+      runSocialWrite,
       showToast,
       updateActiveFriendshipState,
     ]
@@ -3768,6 +4079,9 @@ export default function App() {
     updateActiveAppNotifications((prev) =>
       markAppNotificationRead(prev, item.id, activeViewerId)
     );
+    if (!isDemoMode && SERVER_NOTIFICATION_TYPES.has(item.type)) {
+      fireSocialWrite(() => markNotificationReadApi(item.id));
+    }
     setIsNotificationCenterOpen(false);
 
     const resolution = resolveNotificationNavigation(item, {
@@ -3810,6 +4124,7 @@ export default function App() {
     updateActiveFriendshipState((prev) =>
       markNotificationsReadForUser(prev, activeViewerId)
     );
+    if (!isDemoMode) fireSocialWrite(() => markAllNotificationsReadApi('all'));
     updateActiveRealtimeState((prev) => ({
       ...prev,
       notices: prev.notices.map((n) =>
@@ -4036,6 +4351,7 @@ export default function App() {
     updateActiveFriendshipState((prev) =>
       blockUserInState(prev, activeViewerId, targetId, now)
     );
+    if (!isDemoMode) fireSocialWrite(() => blockUserApi(targetId));
     updateActiveRealtimeState((prev) =>
       cancelRealtimeActivityOnBlock(prev, activeViewerId, targetId, now)
     );
@@ -4081,6 +4397,7 @@ export default function App() {
     updateActiveFriendshipState((prev) =>
       unblockUserInState(prev, activeViewerId, targetId)
     );
+    if (!isDemoMode) fireSocialWrite(() => unblockUserApi(targetId));
     setChatActionError(undefined);
     setBusyActionKey(null);
     showToast(
@@ -4449,6 +4766,14 @@ export default function App() {
               updateActiveFriendshipState((prev) =>
                 markNotificationsReadForUser(prev, activeViewerId)
               );
+              if (
+                !isDemoMode &&
+                activeFriendshipState.notifications.some(
+                  (n) => n.recipientId === activeViewerId && !n.read
+                )
+              ) {
+                fireSocialWrite(() => markAllNotificationsReadApi('friend_notices'));
+              }
               updateActiveRealtimeState((prev) => ({
                 ...prev,
                 notices: prev.notices.map((n) =>
@@ -4522,7 +4847,9 @@ export default function App() {
         return (
           <DiscoverFriendsScreen
             profiles={filteredDiscoverProfiles}
-            totalAvailableCount={totalUnfilteredAvailable.length}
+            totalAvailableCount={
+              isDemoMode ? totalUnfilteredAvailable.length : serverDiscover.total
+            }
             hiddenCount={activeHiddenIds.length}
             myInterests={activeViewerProfile.interests}
             myCourses={activeViewerProfile.courses}

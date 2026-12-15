@@ -39,7 +39,7 @@ Header chống CSRF được kiểm tra **trước** cookie: request thay đổi
 
 `:userId` chấp nhận `me` hoặc đúng id của tài khoản đang đăng nhập; id khác (kể cả id không tồn tại) → `403` với cùng thông báo, nên không thể dò id nào tồn tại.
 
-Không có endpoint nào trả dữ liệu của **người dùng khác**. Các tính năng xã hội (Khám phá, Kết bạn, Tin nhắn, Thử thách 3 phút, Bảng tin) hiện chạy hoàn toàn ở Frontend (dữ liệu mẫu và localStorage) – API của chúng thuộc B2–B9.
+Ở B1 không có endpoint nào trả dữ liệu của **người dùng khác** (từ B2: xem mục 8). Các tính năng xã hội (Khám phá, Kết bạn, Tin nhắn, Thử thách 3 phút, Bảng tin) hiện chạy hoàn toàn ở Frontend (dữ liệu mẫu và localStorage) – API của chúng thuộc B2–B9.
 
 ## 2. Đối tượng `PublicAccount` (`AuthUser` ở Frontend)
 
@@ -282,3 +282,28 @@ Không đổi: đường dẫn, method, body request/response, thông báo lỗi
 - Thứ tự giữ nguyên: JSON lỗi ⇒ `400`, body quá lớn ⇒ `413` được trả trước khi so khớp tài khoản.
 - Kiểm thử: `server/api.contract.test.ts` (describe "B1-FINAL – nhiều tab"), `src/utils/authApi.test.ts`.
 - Không đổi: đường dẫn, method, body và mã trạng thái của mọi endpoint khi header khớp hoặc không có header.
+
+## 8. Thay đổi hợp đồng ở B2 – kết nối người dùng thật
+
+Mọi route dưới đây: **cần phiên** (cookie; thiếu ⇒ `401`). Route GHI còn cần header chống CSRF `X-Requested-With` và header **bắt buộc** `X-Union-Account-Id` (thiếu ⇒ `400 ACCOUNT_HEADER_REQUIRED`; khác tài khoản của phiên ⇒ `409 ACCOUNT_MISMATCH`). Header chỉ chống ghi nhầm tài khoản, **không thay thế** xác thực: chủ sở hữu luôn là `auth.user.id`, Backend không đọc `userId` từ body. Chỉ có khi store là PostgreSQL.
+
+| Method & đường dẫn | Mô tả |
+|---|---|
+| `GET /api/discover?faculty=&interest=&limit=` | Người dùng thật đang hiện trong Khám phá (mặc định 30, tối đa 50). Loại bản thân, hồ sơ chưa hoàn thiện, người `showInDiscover=false`, người bị chặn (hai chiều). Trả `{ profiles[] (có presence), total }`; `total` = số chưa lọc. `"Tất cả"` = không lọc. |
+| `GET /api/users/:userId` | Hồ sơ công khai. `404` nếu không tồn tại / chưa hoàn thiện / bị chặn hai chiều / đang ẩn mà không phải bạn hay đang có lời mời chờ. Email chỉ có khi chủ bật `showEmailOnProfile`. |
+| `POST /api/users/lookup` `{ ids }` | Hồ sơ theo danh sách (≤ 50), cùng quy tắc riêng tư; riêng người **mình đã chặn** vẫn trả (để bỏ chặn trong Cài đặt). |
+| `GET /api/social/sync?presenceIds=` | Ảnh chụp trạng thái cho polling: `requests`, `friendPairs`, `blocks` (chỉ khối do chính mình tạo), `notifications`, `friendNotices`, `unreadCount`, `presence`, `profileIds`. |
+| `POST /api/friends/requests` `{ receiverId }` | Gửi lời mời (`201`). Lỗi: `400` tự gửi, `403 BLOCKED_BY_ME`, `404` (không tồn tại / ẩn / **người đã chặn mình** – cùng một phản hồi), `409 ALREADY_FRIENDS / REQUEST_ALREADY_SENT / REQUEST_RECEIVED`. |
+| `POST /api/friends/requests/:id/accept\|decline\|cancel` | Chỉ người nhận (accept/decline) hoặc người gửi (cancel); người ngoài cuộc ⇒ `404`; không còn chờ ⇒ `409 NOT_PENDING`. |
+| `DELETE /api/friends/:userId` | Hủy kết bạn (`404 NOT_FRIENDS` nếu chưa là bạn). *Chưa có nút trên giao diện (không thuộc UI đã nghiệm thu).* |
+| `PUT /api/blocks/:userId`, `DELETE /api/blocks/:userId` | Chặn (xóa quan hệ bạn bè, hủy lời mời đang chờ; lặp lại không lỗi) / bỏ chặn (không tự khôi phục bạn bè). |
+| `POST /api/notifications/:id/read`, `POST /api/notifications/read-all` `{ scope: bell\|friend_notices\|all }` | Đánh dấu đã đọc (chỉ thông báo của chính mình). |
+| `PUT /api/presence` `{ status: offline\|online\|ready_for_chat\|busy }`, `POST /api/presence/heartbeat` | Đặt trạng thái / báo còn hoạt động. |
+
+Các route ghi trả `{ message, snapshot }` (snapshot cùng dạng `/api/social/sync`) để giao diện cập nhật ngay.
+
+**Presence:** lưu `status` người dùng chọn + `last_seen_at`. Hiển thị **Offline** nếu `offline` hoặc heartbeat quá 90 giây; Frontend gửi heartbeat mỗi 30 giây và polling `/api/social/sync` mỗi 15 giây khi tab đang hiện (không WebSocket, tương thích Vercel). Heartbeat sau khi quá hạn (phiên mới) bắt đầu lại ở `online` (đúng quy tắc: tài khoản thật bắt đầu Online, Sẵn sàng tắt); còn mới thì giữ lựa chọn của người dùng. Đăng xuất ⇒ Offline ngay. Chỉ thấy presence của chính mình, bạn bè và người đang hiện trong Khám phá, không bị chặn. `in_challenge` thuộc B3.
+
+**Thông báo do Backend sở hữu:** `friend_request_received`, `friend_request_accepted` (chuông thông báo) và thông điệp kết bạn `friend_notice` (accepted/declined, hiện ở màn Lời mời, không vào chuông). Mỗi sự kiện đúng một thông báo (`UNIQUE(recipient_id, dedupe_key)`). Thông báo của người đang bị chặn (hai chiều) bị ẩn.
+
+Kiểm thử: `server/social.test.ts`. Không đổi: các endpoint B1.

@@ -463,7 +463,13 @@ describe('PostgreSQL runtime trên database kiểm thử', () => {
     await expectSchemaError(/chưa được migrate/);
 
     await resetAndMigrate(1);
-    await expectSchemaError(/Còn 1 migration chưa chạy: 20261214180100000_sessions-expires-at-index/);
+    await expectSchemaError(
+      /Còn 2 migration chưa chạy: 20261214180100000_sessions-expires-at-index, 20261215090000000_social-foundation/
+    );
+
+    // B2: thiếu riêng migration xã hội.
+    await resetAndMigrate(2);
+    await expectSchemaError(/Còn 1 migration chưa chạy: 20261215090000000_social-foundation/);
 
     await resetAndMigrate();
     await testDb.client.query(`INSERT INTO pgmigrations (name, run_on) VALUES ('29991231000000000_from-the-future', NOW())`);
@@ -476,6 +482,15 @@ describe('PostgreSQL runtime trên database kiểm thử', () => {
     await resetAndMigrate();
     await testDb.client.query('ALTER TABLE users ADD COLUMN nickname text');
     await expectSchemaError(/có cột thừa "nickname"/);
+
+    // B2: schema readiness phủ cả các bảng xã hội.
+    await resetAndMigrate();
+    await testDb.client.query('DROP INDEX uq_friend_requests_pending_pair');
+    await expectSchemaError(/không khớp[\s\S]*thiếu index "uq_friend_requests_pending_pair"/);
+
+    await resetAndMigrate();
+    await testDb.client.query('DROP TABLE user_presence');
+    await expectSchemaError(/user_presence/);
   });
 
   test('kiểm tra schema chạy một lần khi khởi tạo, không lặp lại ở mỗi request', async () => {
@@ -682,11 +697,11 @@ describe('PostgreSQL runtime trên database kiểm thử', () => {
     }
   });
 
-  test('2 migration hiện tại khớp đúng tên đã ghi trong pgmigrations', async () => {
+  test('3 migration hiện tại khớp đúng tên đã ghi trong pgmigrations', async () => {
     await resetAndMigrate();
     const res = await testDb.client.query<{ name: string }>('SELECT name FROM pgmigrations ORDER BY id');
     assert.deepEqual(res.rows.map((r) => r.name), [...MIGRATION_MANIFEST]);
-    assert.equal(MIGRATION_MANIFEST.length, 2);
+    assert.equal(MIGRATION_MANIFEST.length, 3);
   });
 
   test('api/index.ts (Vercel): lỗi cấu hình trả 503 chung, request sau tự khởi tạo lại khi đã sửa', async () => {

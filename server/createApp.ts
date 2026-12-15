@@ -10,6 +10,7 @@
  *   routes/account.ts          – /api/account/*
  *   routes/profile.ts          – /api/profile/*
  *   routes/challenge.ts        – /api/challenge/*
+ *   routes/social.ts           – Khám phá, kết bạn, chặn, thông báo, presence (B2; chỉ khi store là PostgreSQL)
  *   routes/health.ts           – /api/health
  *   routes/devMail.ts          – /api/dev/mail: hộp thư giả lập cho developer (B1-T7), CHỈ khi allowDevOutbox
  *   middleware/errorHandler.ts – /api không tồn tại → 404 JSON; xử lý lỗi thống nhất
@@ -17,7 +18,7 @@
  * Hợp đồng API: docs/API_CONTRACT.md. Quy ước: docs/API_CONVENTIONS.md.
  */
 import express, { type Express } from 'express';
-import { type AccountStore, createAccountStore } from './db.ts';
+import { type AccountStore, createAccountStore, getStorePool } from './db.ts';
 import { type EmailService, createEmailService } from './email.ts';
 import { type ClientIpSource, configureClientIpSource } from './lib/request.ts';
 import { createSessionManager } from './lib/session.ts';
@@ -31,6 +32,8 @@ import { createChallengeRouter } from './routes/challenge.ts';
 import { createDevMailRouter } from './routes/devMail.ts';
 import { createHealthRouter } from './routes/health.ts';
 import { createProfileRouter } from './routes/profile.ts';
+import { createSocialRouter } from './routes/social.ts';
+import { SocialStore } from './social/socialStore.ts';
 
 // Giữ các export cũ để mã và kiểm thử hiện có không phải đổi.
 export {
@@ -77,7 +80,9 @@ export async function createApp(
   const sessions = createSessionManager(store);
   const allowDevOutbox = options?.allowDevOutbox === true;
   const email = options?.email ?? createEmailService({ allowDevOutbox, log });
-  const deps = { store, sessions, email };
+  const pool = getStorePool(store);
+  const social = pool ? new SocialStore(pool) : null;
+  const deps = { store, sessions, email, social };
 
   const app = express();
   configureClientIpSource(app, options?.clientIpSource ?? 'socket');
@@ -94,6 +99,7 @@ export async function createApp(
   app.use(createAccountRouter(deps));
   app.use(createProfileRouter(deps));
   app.use(createChallengeRouter(deps));
+  if (social) app.use(createSocialRouter(deps, social));
   if (allowDevOutbox) app.use(createDevMailRouter({ email }));
   app.use(createHealthRouter({ store, log, timeoutMs: options?.healthTimeoutMs }));
 

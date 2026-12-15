@@ -1,6 +1,6 @@
 # Tiến độ phát triển – UNION HUST
 
-> Cập nhật lần cuối: B1-FINAL (2026-12-15). Không chứa thông tin bí mật.
+> Cập nhật lần cuối: B2 (2026-12-15). Không chứa thông tin bí mật.
 > Quy tắc làm việc: [`../CLAUDE.md`](../CLAUDE.md).
 
 ## 1. Kế hoạch (rút gọn từ B1-FINAL)
@@ -9,7 +9,7 @@
 |---|---|---|
 | B0 | Rà soát hiện trạng, chốt kiến trúc (PostgreSQL, Ably, Express trên Vercel) | ✅ |
 | **B1** | Nền tảng Backend (T0–T8, T7.1, B1-FINAL) | ✅ **Hoàn thành** – tag `b1-complete` |
-| B2 | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | Chưa bắt đầu |
+| **B2** | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ **Hoàn thành** – tag `b2-complete` (chờ nghiệm thu) |
 | B3 | Thử thách 3 phút, Tin nhắn, Bảng tin, lưu trữ hình ảnh thật | Chưa bắt đầu |
 | B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
 
@@ -79,7 +79,7 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 
 | # | Hạn chế | Xử lý dự kiến |
 |---|---|---|
-| L1 | Phần xã hội (Khám phá, Kết bạn, Online/Offline, Thử thách 3 phút, Tin nhắn, Bảng tin, Thông báo) của tài khoản thật vẫn là state trên trình duyệt; mất khi F5 hoặc đăng xuất | B2, B3 (API + Ably) |
+| L1 | ~~Khám phá, Kết bạn, Online/Offline, thông báo kết bạn~~ đã có Backend ở **B2**. Còn là state trình duyệt (mất khi F5/đăng xuất): Thử thách 3 phút, Tin nhắn, Bảng tin và thông báo của chúng | B3 (API + Ably) |
 | L2 | Ảnh thư viện / ảnh đại diện tải lên lưu IndexedDB trên máy (không mã hóa, không đồng bộ giữa thiết bị) | B3 (lưu trữ ảnh thật) |
 | L3 | Chưa cấu hình Resend thật. Quên mật khẩu: nếu nhà cung cấp email phản hồi chậm hơn 1 giây thì vẫn lộ chênh lệch thời gian (R1′) | Trước khi bật email thật (B4) |
 | L4 | `POST /api/auth/verify-email` trả về thông tin tài khoản cho cả người chưa đăng nhập – cần rà soát bớt dữ liệu không cần thiết | Trước production (B4) |
@@ -93,6 +93,14 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 | L12 | NOT TESTED: Safari, Firefox, thiết bị di động, Vercel, PostgreSQL cloud, Resend thật | B4 |
 
 Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6, R5): xem `docs/API_CONTRACT.md` mục 4.
+
+## 6. B2 – Kết nối người dùng thật (chờ nghiệm thu)
+
+- **Backend:** migration `20261215090000000_social-foundation` (5 bảng, đã vào schema readiness); `server/social/socialStore.ts`, `server/routes/social.ts`; hợp đồng: `docs/API_CONTRACT.md` mục 8. Xác thực bằng phiên; API ghi bắt buộc `X-Union-Account-Id` khớp phiên.
+- **Frontend (UI giữ nguyên):** `src/utils/socialApi.ts`, `socialLogic.ts`; `App.tsx` nối Khám phá, kết bạn, chặn, thông báo, presence cho tài khoản thật qua API, polling 15 giây + heartbeat 30 giây. Không còn hồ sơ mẫu trong luồng tài khoản thật. Demo A ↔ B (development) giữ nguyên, vẫn cục bộ.
+- **Kiểm thử:** `test:unit` 131 (+5), `test:db` 217 (+2 bộ mới; cập nhật kỳ vọng số bảng / số migration trong `migrations.test.ts`, `runtime.test.ts`, thêm kiểm tra drift cho bảng xã hội); `lint`, `build` đạt. Trình duyệt (Chrome, 2 phiên độc lập, database test, dev và bản build production): 20/20 bước đạt, console không lỗi – Khám phá/lọc, gửi–chấp nhận–từ chối–hủy lời mời, thông báo + điều hướng, chặn/bỏ chặn, presence 4 trạng thái, F5, đăng xuất/đăng nhập lại.
+- **Lỗi tìm thấy khi kiểm thử trình duyệt và đã sửa:** hồ sơ người đã chặn không tải lại được sau F5 ⇒ danh sách chặn rỗng, không bỏ chặn được.
+- **Hạn chế B2:** (a) database dev chưa được migrate (theo quy tắc không đụng dev) – chủ dự án chạy `bun run db:migrate` trước khi dùng; (b) chưa có nút "Hủy kết bạn" trên giao diện (API đã có, UI chưa thuộc bản đã nghiệm thu); (c) polling 15 giây nên thông báo/presence có độ trễ tối đa ~15 giây (heartbeat hết hạn 90 giây); (d) ảnh đại diện tải lên là data URL tối đa ~480KB nằm trong hồ sơ ⇒ danh sách Khám phá giới hạn 30 (tối đa 50) hồ sơ mỗi lần, chờ lưu trữ ảnh thật ở B3; (e) tin nhắn, Thử thách 3 phút, Bảng tin và các thông báo của chúng vẫn là state cục bộ (B3); (f) "Ẩn gợi ý này" vẫn chỉ lưu trong bộ nhớ; (g) nhiều tab: heartbeat tự động làm tab cũ phát hiện lệch tài khoản sớm hơn (hiện thông báo 409 chuẩn).
 
 ## Quy tắc làm việc tiết kiệm token
 
