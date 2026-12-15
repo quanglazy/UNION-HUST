@@ -149,6 +149,8 @@ Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6
 - **Kiểm thử:** `server/demoSeed.test.ts` (trong `test:db`, chỉ database test): dữ liệu đúng danh mục, lớp bảo vệ database, dry-run không ghi, đủ 10, chạy lại không trùng, tài khoản thật không đổi, `verifyPassword`, đăng nhập API, Khám phá thấy đủ 10.
 - **Hạn chế:** **chưa chạy trên Neon thật** (chưa có `SEED_DATABASE_URL`); chủ dự án tự chạy dry-run rồi `--confirm-production`. Tài khoản demo chưa xác minh email (chức năng xã hội hiện chưa bị khóa theo xác minh).
 
+- **Ảnh đại diện demo:** `bun run seed:avatars` (`scripts/seed-demo-avatars.ts`, `server/demo/demoAvatars.ts`) gán 10 ảnh WebP trong `union-demo-avatars/union-demo-avatars` cho đúng 10 tài khoản demo theo tên file, bằng cơ chế sẵn có (`user_photos` role `avatar` + `users.avatar = /api/photos/<id>`, id cố định ⇒ idempotent). Cùng lớp bảo vệ `seed:demo` (SEED_DATABASE_URL, Neon + neondb, dry-run mặc định, `--confirm-production`, một transaction). Không tạo tài khoản, không xóa ảnh; tài khoản demo đã tự đổi ảnh thì bỏ qua. Kiểm thử: `server/demoAvatars.test.ts` (trong `test:db`). **Chưa ghi lên Neon thật.**
+
 ## Quy tắc làm việc tiết kiệm token
 
 Đã thêm mục "Tiết kiệm token" và định dạng báo cáo 5 mục vào `CLAUDE.md`. Chỉ thay đổi tài liệu, không đổi mã nguồn nên chưa chạy lại test.
