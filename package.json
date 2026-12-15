@@ -31,6 +31,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "helmet": "^9.0.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "node-pg-migrate": "9.0.1",

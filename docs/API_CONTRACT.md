@@ -1,6 +1,6 @@
 # Hợp đồng API hiện tại – UNION HUST
 
-> Phạm vi: B1-T4, cập nhật B1-T5. Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
+> Phạm vi: B1-T4, cập nhật B1-T5 và B1-T6 (Backend Security Hardening). Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
 > Được kiểm chứng tự động bởi `server/api.contract.test.ts` (qua `createApp`) và `server/server.integration.test.ts` (qua `server.ts` dev/production và `api/index.ts` của Vercel), chạy trong `bun run test:db`.
 > Quy ước chung (CSRF, định dạng lỗi, cookie, mã trạng thái): xem `docs/API_CONVENTIONS.md`.
 > Mục 4 liệt kê **lỗi đã biết** – đó là hành vi hiện tại nhưng **không phải hợp đồng** cần duy trì.
@@ -73,8 +73,13 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 - Route có "Chống CSRF" có thể trả `403` (xem `API_CONVENTIONS.md`).
 - Body không phải JSON hợp lệ (khi `Content-Type: application/json`) → `400 { "error": "Dữ liệu gửi lên không đúng định dạng JSON." }` *(B1-T5, trước đây 500)*.
 - Body lớn hơn **700kb** (716.800 byte, giới hạn không đổi) → `413 { "error": "Dữ liệu gửi lên vượt quá dung lượng cho phép." }` *(B1-T5, trước đây 500)*.
+- Body dùng bảng mã ký tự không hỗ trợ (ví dụ `Content-Type: application/json; charset=latin1`) → `415 { "error": "Bảng mã ký tự của dữ liệu gửi lên không được hỗ trợ. Vui lòng dùng UTF-8." }`; kiểu nén không hỗ trợ (`Content-Encoding` khác gzip/deflate/identity) → `415 { "error": "Kiểu nén của dữ liệu gửi lên không được hỗ trợ." }` *(B1-T6, D7, trước đây 500)*.
+- Body không đọc được (dữ liệu nén hỏng, client ngắt giữa chừng, độ dài sai) → `400 { "error": "Không đọc được dữ liệu gửi lên. Vui lòng thử lại." }`; tham số đường dẫn mã hóa `%` sai (ví dụ `/api/account/%E0%A4%A`) → `400 { "error": "Yêu cầu không hợp lệ." }` *(B1-T6, D7, trước đây 500)*.
 - Lỗi database → `503`; lỗi khác → `500` (thông báo chung).
 - Mọi phản hồi `/api` có header `X-Request-Id` (UUID) để đối chiếu với log máy chủ *(B1-T5)*.
+- Mọi phản hồi `/api` (kể cả lỗi) có security header chặt *(B1-T6)*: `Content-Security-Policy: default-src 'none';base-uri 'none';form-action 'none';frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy`/`Cross-Origin-Resource-Policy: same-origin`, không có `X-Powered-By`; `Strict-Transport-Security: max-age=31536000; includeSubDomains` chỉ ở production (`server.ts` với `NODE_ENV=production`) và Vercel. Không có header CORS nào (`Access-Control-Allow-*`).
+- Mọi phản hồi `429` có header `Retry-After` = số giây chờ **thực tế còn lại** (thường `900` ngay khi bị khóa) *(B1-T6, D5)*; câu thông báo giữ nguyên.
+- Rate limit theo IP dùng **IP tin cậy** *(B1-T6, K4)*: `server.ts` (local/tự host) dùng địa chỉ socket TCP, bỏ qua mọi header `X-Forwarded-For`/`X-Real-IP`/`X-Vercel-Forwarded-For`/`Forwarded`; `api/index.ts` (Vercel) dùng `x-vercel-forwarded-for` (dự phòng `x-real-ip`) do Vercel ghi đè. Chi tiết: `API_CONVENTIONS.md` mục 8.
 
 **Route không tồn tại:** mọi method tới `/api` hoặc `/api/...` không khớp route nào (kể cả sai method trên đường dẫn có thật, ví dụ `GET /api/auth/login`; riêng `OPTIONS` trên đường dẫn có thật vẫn được Express tự trả `200` kèm header `Allow` như trước) → `404 { "error": "Không tìm thấy API được yêu cầu." }` JSON *(B1-T5)*. Áp dụng như nhau ở `createApp`, server cục bộ (`bun run dev`), `server.ts` production và Vercel; không bao giờ trả trang giao diện. Không cần header chống CSRF.
 
@@ -85,6 +90,7 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 - Không có/sai/hết hạn cookie → `200 { authenticated: false, user: null, emailServiceConfigured, databaseProvider }` (**không** trả 401).
 - Phiên hợp lệ → `200 { authenticated: true, user: PublicAccount, emailServiceConfigured, databaseProvider }`.
 - Phiên hết hạn bị xóa khỏi database khi phát hiện. Không gia hạn phiên, không đặt lại cookie.
+- Nếu request gửi nhiều giá trị `union_session` (trình duyệt còn cookie kiểu cũ trước B1-T6), giá trị hợp lệ đầu tiên được dùng *(B1-T6)*.
 
 ### 3.3. `POST /api/auth/register`
 - Body: `{ email, password, confirmPassword }`.
@@ -100,15 +106,18 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 - Thứ tự: email → mật khẩu rỗng → rate limit → xác thực. Lỗi định dạng (400) **không** bị tính vào rate limit.
 - `200 { user: PublicAccount }` + cookie phiên **mới** (các phiên khác vẫn giữ).
 - Lỗi: `400 field=email` · `400 field=password` · `401` (sai mật khẩu **hoặc** email chưa đăng ký – cùng thông báo) · `429` (kể cả khi lần đó đúng mật khẩu).
+- Email chưa đăng ký vẫn chạy một lần scrypt với hash giả cùng tham số, nên thời gian xử lý tương đương sai mật khẩu *(B1-T6, K5)*.
 
 ### 3.5. `POST /api/auth/logout`
 - `200 { ok: true }` + cookie xóa (`Max-Age=0`). Phiên trong database bị xóa; phiên khác của cùng tài khoản giữ nguyên. Không có phiên vẫn `200`.
+- Từ B1-T6: hủy phiên của **mọi** giá trị `union_session` mà request gửi lên (kể cả cookie kiểu cũ), và xóa cả cookie kiểu cũ (xem mục 5).
 
 ### 3.6. `POST /api/auth/change-password`
 - Body: `{ currentPassword, newPassword, confirmNewPassword }`.
 - Thứ tự: đăng nhập → `currentPassword` rỗng → rate limit → đúng mật khẩu hiện tại → độ mạnh → khác mật khẩu cũ → xác nhận.
 - `200 { ok: true, message }`; giữ phiên hiện tại (không đổi cookie), **xóa mọi phiên khác**.
 - Lỗi: `401` · `400 field=currentPassword` (rỗng hoặc **sai** – cố ý 400, không phải 401, để Frontend không tự đăng xuất) · `400 field=newPassword` (yếu hoặc trùng mật khẩu cũ) · `400 field=confirmNewPassword` · `429`.
+- *(B1-T6, K6)* Đổi mật khẩu + xóa bộ đếm sai mật khẩu + hủy các phiên khác nằm trong **một transaction**; lỗi ở bất kỳ bước nào ⇒ `500` và không thay đổi gì. Trong transaction kiểm tra lại: phiên hiện tại còn hiệu lực (nếu bị hủy đồng thời ⇒ `401`) và mật khẩu chưa bị đổi kể từ lúc xác minh (nếu đã bị đổi đồng thời ⇒ `400 field=currentPassword`) – đúng như phản hồi khi các yêu cầu đến tuần tự. Nhiều yêu cầu đổi mật khẩu đồng thời: đúng một yêu cầu thành công.
 
 ### 3.7. `POST /api/auth/forgot-password`
 - Body: `{ email }`. Thứ tự: rate limit → email → dịch vụ email.
@@ -119,11 +128,13 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 - Body: `{ token, newPassword, confirmNewPassword }`. Thứ tự: token (≥ 32 ký tự) → độ mạnh → xác nhận → dùng token.
 - `200 { ok: true, message }`; **xóa mọi phiên** của tài khoản; không tự đăng nhập.
 - Lỗi: `400` (token thiếu/sai/hết hạn/đã dùng/sai mục đích) · `400 field=newPassword` · `400 field=confirmNewPassword`. Lỗi mật khẩu **không** làm mất token.
+- *(B1-T6, K6)* Kiểm tra lại token, đánh dấu đã dùng, đổi mật khẩu, hủy mọi phiên trong **một transaction**: lỗi ở bất kỳ bước nào ⇒ `500`, token **vẫn dùng được**, mật khẩu và phiên không đổi. Nhiều yêu cầu đồng thời cùng token: đúng một thành công, còn lại `400`.
 
 ### 3.9. `POST /api/auth/verify-email`
 - Body: `{ token }`. Không cần đăng nhập.
 - `200 { ok: true, user: PublicAccount }` với `emailVerified: true`.
 - Lỗi: `400` (token thiếu/sai/hết hạn/đã dùng/sai mục đích).
+- *(B1-T6, K6)* Dùng token + đánh dấu đã xác minh trong **một transaction** (lỗi ⇒ token không bị mất).
 
 ### 3.10. `POST /api/auth/verify-email/resend`
 - Thứ tự: đăng nhập → đã xác minh → dịch vụ email → rate limit → gửi.
@@ -174,17 +185,43 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 | K2 | Body > 700kb → `500` | `413 { error }`, giới hạn giữ nguyên 700kb | test thường (trước là `todo`) |
 | K3 | `/api` không tồn tại: `createApp`/Vercel trả HTML 404; server cục bộ và `server.ts` production với GET trả **trang SPA `200`** | `404 { error }` JSON ở mọi điểm khởi chạy, mọi method | test thường (trước là `todo`) + kiểm thử qua server thật |
 
+**Đã xử lý ở B1-T6** (nay là hợp đồng):
+
+| # | Trước T6 | Sau T6 | Kiểm thử |
+|---|---|---|---|
+| K4 | IP lấy từ `X-Forwarded-For` do client tự đặt ⇒ đổi header là vượt được rate limit theo IP | Local/tự host: địa chỉ socket, bỏ qua mọi header IP. Vercel: `x-vercel-forwarded-for`/`x-real-ip` do Vercel ghi đè; header thiếu/không hợp lệ ⇒ chung một nhóm | test thường (trước là `todo`) + giả mạo 4 loại header, 15 request đồng thời, chế độ Vercel, qua `server.ts` và `api/index.ts` |
+| K5 | Email chưa đăng ký: ~3ms; email có thật sai mật khẩu: ~31ms (đo 60 lần) | Cả hai ~31ms (chênh trung vị 0,15ms, tỉ lệ 1,005) – scrypt với hash giả | test so sánh trung vị + đo lặp lại 60 lần |
+| K6 | Đổi/đặt lại mật khẩu, xác minh email gồm nhiều câu lệnh rời: lỗi giữa chừng để lại trạng thái dở dang (đã đo: mật khẩu đã đổi + token đã dùng nhưng phiên chưa hủy); 4 yêu cầu đổi mật khẩu đồng thời đều `200` | Một transaction cho mỗi nghiệp vụ, kiểm tra lại token/phiên/mật khẩu bên trong; rollback toàn bộ khi lỗi; đồng thời: đúng 1 thành công | test rollback (trigger gây lỗi trong database kiểm thử) + test đồng thời |
+| D5 | `429` không có `Retry-After` | `Retry-After` = giây chờ thực tế | test thường |
+| D7 | Lỗi đọc body khác K1/K2 → `500` | `415` (bảng mã/kiểu nén không hỗ trợ), `400` (body không đọc được, tham số `%` sai) | test thường |
+| S1 *(phát hiện ở T6)* | Không có `APP_URL`: liên kết trong email dựng từ `X-Forwarded-Host`/`X-Forwarded-Proto` do client gửi ⇒ kẻ tấn công yêu cầu đặt lại mật khẩu cho nạn nhân với `X-Forwarded-Host: evil.example.com` thì email chứa liên kết (kèm token thật) tới máy chủ của kẻ tấn công | Local/tự host chỉ dùng `Host`; Vercel dùng header do Vercel đặt | test thường |
+| S2 *(phát hiện ở T6)* | Kiểm tra Origin so với `X-Forwarded-Host` do client gửi ⇒ client gửi kèm header đó thì Origin lạ được chấp nhận | Local chỉ so với `Host`; có Origin mà không xác định được host ⇒ `403`; `Sec-Fetch-Site: cross-site` ⇒ `403` | test thường |
+| S3 *(phát hiện ở T6)* | Đoạn đường dẫn chứa token/email (client gọi sai) được ghi nguyên văn vào log | Đoạn ≥ 32 ký tự hoặc có `@`/`%40` ⇒ `[redacted]` | test thường |
+
 **Còn tồn tại:**
 
 | # | Hiện tượng | Ảnh hưởng | Xử lý |
 |---|---|---|---|
-| K4 | IP lấy từ header `X-Forwarded-For` do client tự đặt ⇒ vượt được rate limit theo IP (đăng ký, quên mật khẩu, khóa đăng nhập theo IP+email) | Giảm hiệu quả chống spam/brute-force | **T6** (đã thống nhất). Test `todo` |
-| K5 | Đăng nhập với email chưa đăng ký bỏ qua bước băm mật khẩu (timing) | Có thể đoán email đã đăng ký qua thời gian phản hồi | **T6** (đã thống nhất) |
-| K6 | Đổi/đặt lại mật khẩu không nằm trong một transaction | Lỗi giữa chừng có thể để lại trạng thái dở dang | **T6** (đã thống nhất) |
 | D1 | `PATCH /api/profile` kiểm tra khác onboarding (mục 3.14), lỗi không có `field` | Không nhất quán; Frontend đã tự kiểm tra trước khi gửi nên chưa gây lỗi | **Giữ nguyên** (quyết định ở T5) |
 | D2 | Frontend: tiền tố `/api/auth/verify-email` trong danh sách endpoint công khai cũng khớp `/api/auth/verify-email/resend` ⇒ 401 từ resend không phát sự kiện hết phiên | Hết phiên khi bấm "gửi lại" không tự đưa về `/login` (vẫn hiện thông báo lỗi) | Xem xét ở **T7** (chưa sửa Frontend) |
 | D3 | `databaseProvider` trong `/me` và `/capabilities` là thông tin nội bộ, giao diện không dùng; Frontend vẫn khai báo `'sqlite'` và mặc định `'sqlite'` | Không ảnh hưởng hiển thị | **Giữ nguyên** trong hợp đồng (quyết định ở T5) |
 | D4 | `GET /api/auth/capabilities`, `GET /api/account/:userId`, `POST /api/challenge/invite`, các biến thể `/:userId` – Frontend không dùng | Bề mặt API thừa | **Giữ nguyên**, không xóa endpoint (quyết định ở T5) |
-| D5 | `429` không có header `Retry-After`; thời gian chờ chỉ nằm trong câu thông báo | Client máy không đọc được thời gian chờ | Ghi nhận |
-| D6 | Cookie luôn có `Secure; SameSite=None; Partitioned` | Truy cập bằng HTTP qua địa chỉ không phải `localhost` (ví dụ IP mạng LAN) thì trình duyệt không lưu cookie ⇒ không đăng nhập được | Ghi nhận (không đổi cookie ở T5) |
-| D7 | Lỗi đọc body khác K1/K2 (ví dụ `Content-Type: application/json; charset=latin1` → bộ mã không hỗ trợ) vẫn trả `500` | Hiếm gặp; client gửi sai bộ mã nhận lỗi hệ thống thay vì `415` | Ghi nhận, chờ quyết định (ngoài phạm vi K1–K3) |
+| D6 | Cookie luôn `Secure` | Truy cập bằng HTTP qua địa chỉ không phải `localhost` (ví dụ IP mạng LAN) thì trình duyệt không lưu cookie ⇒ không đăng nhập được | **Giữ nguyên** (quyết định ở T6: không nới lỏng bảo mật cookie) |
+| R1 | `POST /api/auth/forgot-password` (khi đã cấu hình email): email đã đăng ký mất thêm thời gian tạo token + gửi thư | Có thể đoán email đã đăng ký qua thời gian phản hồi (nội dung phản hồi vẫn giống hệt) | Chưa xử lý (cần đổi cách gửi thư – chờ quyết định). `register` trả `409` cho email đã đăng ký là hành vi có chủ đích |
+| R2 | CSP của **trang giao diện** đang ở chế độ **report-only** | Chưa chặn tài nguyên ngoài danh sách (chỉ báo trên console) | Chờ quyết định bật bắt buộc (đã kiểm thử: 0 vi phạm trên bản build thật) |
+| R3 | Trên Vercel, trang giao diện do CDN của Vercel phục vụ (không qua Express) | Security header/CSP của trang giao diện chưa áp dụng trên Vercel (API thì có) | Cần thêm `headers` trong `vercel.json` – chưa làm (chưa thay đổi production) |
+| R4 | Rate limit theo từng địa chỉ IPv6 đầy đủ | Kẻ tấn công có cả dải IPv6 (/64) có thể xoay địa chỉ | Ghi nhận (đổi chính sách rate limit – ngoài phạm vi T6) |
+| R5 | `OPTIONS` trên đường dẫn có thật trả `200` kèm `Allow` (Express tự xử lý) | Không lộ dữ liệu; không có header CORS | Ghi nhận |
+
+## 5. Thay đổi hợp đồng ở B1-T6 (đã được duyệt)
+
+| Thay đổi | Trước | Sau | Ảnh hưởng Frontend |
+|---|---|---|---|
+| Cookie phiên | `union_session=<token>; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=604800` | `union_session=<token>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800` | Không (cookie HttpOnly, Frontend không đọc). Trang chạy trong iframe khác site (ví dụ khung xem trước của AI Studio) sẽ không còn giữ được đăng nhập – đúng kiến trúc website độc lập |
+| Set-Cookie khi đăng ký/đăng nhập/đăng xuất | 1 header | 2 header, theo thứ tự: (1) `union_session=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0` – xóa cookie kiểu cũ; (2) cookie phiên (hoặc cookie xóa `SameSite=Lax; Max-Age=0`) | Không. Phần chuyển tiếp này có thể bỏ sau 7 ngày kể từ khi triển khai |
+| `429` | chỉ body | thêm `Retry-After` | Không |
+| D7 | `500` | `415`/`400` | Không (Frontend luôn gửi JSON UTF-8 không nén) |
+| Security header trên `/api` | không có | như đầu mục 3 | Không |
+| CSRF | – | thêm `403` cho `Sec-Fetch-Site: cross-site` và cho Origin khi không xác định được host; local không tin `X-Forwarded-Host` | Không (Frontend gửi cùng nguồn) |
+| Đổi mật khẩu đồng thời | mọi yêu cầu `200`, mật khẩu cuối là của yêu cầu ghi sau cùng | đúng một `200`; còn lại `400 field=currentPassword` hoặc `401` như khi gửi tuần tự | Không |
+| Đăng xuất | hủy phiên của cookie hợp lệ | hủy phiên của mọi cookie `union_session` gửi lên | Không |

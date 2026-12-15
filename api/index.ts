@@ -47,7 +47,9 @@ async function getApp(): Promise<Express> {
           console.warn(`[env] Cảnh báo: ${warning}`);
         }
       })
-      .then(() => createApp())
+      // K4 (B1-T6): handler này CHỈ chạy sau hạ tầng proxy của Vercel ⇒ IP client lấy từ header do
+      // Vercel đặt/ghi đè (x-vercel-forwarded-for, x-real-ip). Xem server/lib/request.ts.
+      .then(() => createApp({ clientIpSource: 'vercel', hsts: true }))
       .then(({ app }) => app)
       .catch((err) => {
         // Không giữ lỗi khởi tạo vĩnh viễn: request sau sẽ thử khởi tạo lại

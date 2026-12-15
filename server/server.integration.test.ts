@@ -9,6 +9,10 @@
  * body quá lớn → 413, health check, các route giao diện vẫn mở trực tiếp / F5 được, luồng tài khoản
  * qua server thật, log của tiến trình không lộ dữ liệu nhạy cảm.
  *
+ * B1-T6 bổ sung: security headers (helmet) cho API và trang giao diện ở cả dev/production, cookie
+ * SameSite=Lax qua server thật, chế độ IP 'vercel' của api/index.ts (K4), và production server.ts với
+ * BẢN BUILD THẬT (dist/ của dự án – chạy "bun run build" trước; bỏ qua nếu chưa có dist/).
+ *
  * Mọi máy chủ con chỉ kết nối database kiểm thử dùng riêng (union_hust_test, đã kiểm tra an toàn,
  * xóa sạch và migrate trước khi chạy). Không gửi email (RESEND_API_KEY để trống). Cần "bun run db:up".
  */
@@ -107,8 +111,8 @@ async function startServerProcess(mode: 'development' | 'production', cwd: strin
   };
 }
 
-async function call(baseUrl: string, method: string, urlPath: string, opts: { body?: unknown; rawBody?: string; cookie?: string; accept?: string } = {}) {
-  const headers: Record<string, string> = {};
+async function call(baseUrl: string, method: string, urlPath: string, opts: { body?: unknown; rawBody?: string; cookie?: string; accept?: string; headers?: Record<string, string> } = {}) {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (method !== 'GET' && method !== 'HEAD') headers['X-Requested-With'] = 'XMLHttpRequest';
   if (opts.body !== undefined || opts.rawBody !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.cookie) headers.Cookie = opts.cookie;
@@ -121,9 +125,52 @@ async function call(baseUrl: string, method: string, urlPath: string, opts: { bo
   const text = await res.text();
   let data: any = null;
   try { data = JSON.parse(text); } catch { data = null; }
-  const setCookie = res.headers.get('set-cookie');
-  const m = setCookie?.match(/union_session=([^;]+)/);
-  return { status: res.status, text, data, headers: res.headers, cookie: m ? `union_session=${m[1]}` : undefined };
+  const setCookies = res.headers.getSetCookie();
+  // B1-T6: Set-Cookie đầu tiên xóa cookie kiểu cũ (Partitioned); cookie phiên hiện hành là mục cuối.
+  const sessionCookie = setCookies.filter((c) => c.startsWith('union_session=') && !c.includes('Partitioned')).at(-1);
+  const m = sessionCookie?.match(/union_session=([^;]+)/);
+  return { status: res.status, text, data, headers: res.headers, setCookies, sessionCookie, cookie: m ? `union_session=${m[1]}` : undefined };
+}
+
+const API_CSP = "default-src 'none';base-uri 'none';form-action 'none';frame-ancestors 'none'";
+const HSTS_VALUE = 'max-age=31536000; includeSubDomains';
+
+/** B1-T6: security header của phản hồi /api (helmet, chính sách chặt, bắt buộc). */
+function assertApiSecurityHeaders(h: Headers, where: string, hsts: boolean) {
+  assert.equal(h.get('content-security-policy'), API_CSP, where);
+  assert.equal(h.get('x-frame-options'), 'DENY', where);
+  assert.equal(h.get('x-content-type-options'), 'nosniff', where);
+  assert.equal(h.get('referrer-policy'), 'no-referrer', where);
+  assert.equal(h.get('x-powered-by'), null, where);
+  assert.equal(h.get('strict-transport-security'), hsts ? HSTS_VALUE : null, where);
+}
+
+/** B1-T6: security header của trang giao diện/tài nguyên tĩnh (CSP report-only). */
+function assertSpaSecurityHeaders(h: Headers, where: string, mode: 'development' | 'production') {
+  const csp = h.get('content-security-policy-report-only') ?? '';
+  assert.equal(h.get('content-security-policy'), null, `${where}: CSP của trang giao diện chỉ ở chế độ report-only`);
+  for (const directive of [
+    "default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-ancestors 'self'",
+    "font-src 'self' https://fonts.gstatic.com data:", "img-src 'self' data: blob:",
+  ]) {
+    assert.ok(csp.includes(directive), `${where}: thiếu "${directive}" trong ${csp}`);
+  }
+  if (mode === 'production') {
+    assert.ok(csp.includes("script-src 'self';"), `${where}: ${csp}`);
+    assert.ok(csp.includes("style-src 'self' https://fonts.googleapis.com;"), `${where}: ${csp}`);
+    assert.ok(csp.includes("connect-src 'self';"), `${where}: ${csp}`);
+    assert.ok(!csp.includes('unsafe-inline'), `${where}: production không cho phép 'unsafe-inline'`);
+  } else {
+    assert.ok(csp.includes("script-src 'self' 'unsafe-inline'"), `${where}: ${csp}`);
+    assert.ok(csp.includes("connect-src 'self' ws: wss:"), `${where}: ${csp}`);
+  }
+  assert.ok(!csp.includes('upgrade-insecure-requests'), where);
+  assert.equal(h.get('x-frame-options'), 'SAMEORIGIN', where);
+  assert.equal(h.get('x-content-type-options'), 'nosniff', where);
+  assert.equal(h.get('referrer-policy'), 'strict-origin-when-cross-origin', where);
+  assert.equal(h.get('cross-origin-opener-policy'), 'same-origin', where);
+  assert.equal(h.get('x-powered-by'), null, where);
+  assert.equal(h.get('strict-transport-security'), mode === 'production' ? HSTS_VALUE : null, where);
 }
 
 /** Kiểm tra chung cho mọi điểm khởi chạy: K1, K2, K3 và health. */
@@ -179,12 +226,29 @@ describe('server.ts – chế độ phát triển (Vite middleware, như "bun ru
     }
   });
 
+  it('B1-T6: security headers – trang giao diện + module Vite (CSP report-only, chính sách dev); API (chặt, không HSTS)', async () => {
+    for (const route of ['/', '/login', '/settings']) {
+      const r = await call(server.baseUrl, 'GET', route, { accept: 'text/html' });
+      assertSpaSecurityHeaders(r.headers, route, 'development');
+    }
+    for (const asset of ['/src/main.tsx', '/@vite/client', '/src/assets/images/avatar_minh_anh_1794933122152.jpg']) {
+      const r = await call(server.baseUrl, 'GET', asset);
+      assert.equal(r.status, 200, asset);
+      assertSpaSecurityHeaders(r.headers, asset, 'development');
+    }
+    for (const urlPath of ['/api/auth/me', '/api/khong-ton-tai', '/api/health']) {
+      assertApiSecurityHeaders((await call(server.baseUrl, 'GET', urlPath)).headers, urlPath, false);
+    }
+  });
+
   it('luồng tài khoản qua server thật sau khi tách router: đăng ký, phiên, onboarding, sửa hồ sơ, quyền riêng tư, đổi mật khẩu, đăng xuất, đăng nhập', async () => {
     const base = server.baseUrl;
     const email = 'may.chu.that@sis.hust.edu.vn';
     const reg = await call(base, 'POST', '/api/auth/register', { body: { email, password: PASSWORD, confirmPassword: PASSWORD } });
     assert.equal(reg.status, 201, reg.text);
     assert.ok(reg.cookie);
+    // B1-T6: cookie phiên SameSite=Lax qua server thật.
+    assert.match(reg.sessionCookie ?? '', /^union_session=[0-9a-f]{64}; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800$/);
     const cookie = reg.cookie!;
     assert.equal((await call(base, 'GET', '/api/auth/me', { cookie })).data.authenticated, true);
 
@@ -265,6 +329,76 @@ describe('server.ts – chế độ production (dist/ + SPA fallback)', () => {
     assert.equal(me.status, 200);
     assert.equal(me.data.authenticated, false);
   });
+
+  it('B1-T6: security headers – trang giao diện/tài nguyên tĩnh (CSP report-only, chính sách production, HSTS); API (chặt, HSTS)', async () => {
+    for (const route of ['/', '/home', '/assets/app-test.js']) {
+      assertSpaSecurityHeaders((await call(server.baseUrl, 'GET', route, { accept: 'text/html' })).headers, route, 'production');
+    }
+    for (const urlPath of ['/api/auth/me', '/api/khong-ton-tai']) {
+      assertApiSecurityHeaders((await call(server.baseUrl, 'GET', urlPath)).headers, urlPath, true);
+    }
+  });
+
+  it('B1-T6 (K4): server.ts không tin header IP do client gửi – X-Forwarded-For giả không vượt được giới hạn đăng ký', async () => {
+    let last = 0;
+    for (let i = 0; i < 11; i++) {
+      last = (await call(server.baseUrl, 'POST', '/api/auth/register', { body: { email: 'x@gmail.com' }, headers: { 'X-Forwarded-For': `203.0.113.${i}`, 'X-Vercel-Forwarded-For': `198.51.100.${i}` } })).status;
+    }
+    assert.equal(last, 429);
+  });
+});
+
+// ---------------------------------------------------------------------------
+const REAL_DIST = path.join(PROJECT_ROOT, 'dist', 'index.html');
+describe('server.ts – production với BẢN BUILD THẬT (dist/ của dự án)', { skip: fs.existsSync(REAL_DIST) ? false : 'chưa có dist/ – chạy "bun run build" trước' }, () => {
+  let server: RunningServer;
+  before(async () => { server = await startServerProcess('production', PROJECT_ROOT); });
+  after(async () => { await server?.stop(); });
+
+  it('index.html thật + mọi file JS/CSS nó tham chiếu + ảnh trong dist/ → 200 đúng kiểu, có security header production', async () => {
+    const index = await call(server.baseUrl, 'GET', '/', { accept: 'text/html' });
+    assert.equal(index.status, 200);
+    assert.equal(index.text, fs.readFileSync(REAL_DIST, 'utf8'));
+    assertSpaSecurityHeaders(index.headers, '/', 'production');
+    const refs = [...index.text.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]);
+    assert.ok(refs.some((r) => r.endsWith('.js')) && refs.some((r) => r.endsWith('.css')), JSON.stringify(refs));
+    const images = fs.readdirSync(path.join(PROJECT_ROOT, 'dist', 'src', 'assets', 'images')).map((f) => `/src/assets/images/${f}`);
+    for (const ref of [...refs, ...images]) {
+      const r = await fetch(`${server.baseUrl}${ref}`);
+      const body = Buffer.from(await r.arrayBuffer());
+      assert.equal(r.status, 200, ref);
+      assert.ok(body.length > 0, ref);
+      const type = r.headers.get('content-type') ?? '';
+      if (ref.endsWith('.js')) assert.match(type, /javascript/, ref);
+      else if (ref.endsWith('.css')) assert.match(type, /text\/css/, ref);
+      else assert.match(type, /^image\//, ref);
+      assertSpaSecurityHeaders(r.headers, ref, 'production');
+    }
+  });
+
+  it('route giao diện mở trực tiếp / F5 → index.html thật; /api không tồn tại → 404 JSON', async () => {
+    const indexHtml = fs.readFileSync(REAL_DIST, 'utf8');
+    for (const route of SPA_ROUTES) {
+      const r = await call(server.baseUrl, 'GET', route, { accept: 'text/html' });
+      assert.equal(r.status, 200, route);
+      assert.equal(r.text, indexHtml, route);
+    }
+    await assertApiErrorHandling(server.baseUrl);
+  });
+
+  it('luồng tài khoản cơ bản qua production server (cookie SameSite=Lax, đăng xuất xóa cookie)', async () => {
+    const base = server.baseUrl;
+    const email = 'ban.build.that@sis.hust.edu.vn';
+    // Từ B1-T6 mọi request local cùng một IP (socket): dọn bộ đếm do các test trước để lại (database kiểm thử).
+    await testDb.client.query('DELETE FROM auth_rate_limits');
+    const reg = await call(base, 'POST', '/api/auth/register', { body: { email, password: PASSWORD, confirmPassword: PASSWORD } });
+    assert.equal(reg.status, 201, reg.text);
+    assert.match(reg.sessionCookie ?? '', /SameSite=Lax; Max-Age=604800$/);
+    assert.equal((await call(base, 'GET', '/api/auth/me', { cookie: reg.cookie })).data.authenticated, true);
+    const out = await call(base, 'POST', '/api/auth/logout', { cookie: reg.cookie });
+    assert.equal(out.sessionCookie, 'union_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0');
+    assert.equal((await call(base, 'GET', '/api/auth/me', { cookie: reg.cookie })).data.authenticated, false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -317,6 +451,25 @@ describe('api/index.ts – handler của Vercel', () => {
     console.log = () => {};
     try {
       await assertApiErrorHandling(base);
+    } finally {
+      console.log = original;
+    }
+  });
+
+  it('B1-T6 (K4): handler Vercel lấy IP từ x-vercel-forwarded-for (header do Vercel ghi đè); X-Forwarded-For bị bỏ qua; security header có HSTS', async () => {
+    const original = console.log;
+    console.log = () => {};
+    try {
+      await testDb.client.query('DELETE FROM auth_rate_limits');
+      const reg = (headers: Record<string, string>) => call(base, 'POST', '/api/auth/register', { body: { email: 'x@gmail.com' }, headers });
+      for (let i = 0; i < 10; i++) {
+        assert.equal((await reg({ 'X-Vercel-Forwarded-For': '198.51.100.10', 'X-Forwarded-For': `203.0.113.${i}` })).status, 400);
+      }
+      const blocked = await reg({ 'X-Vercel-Forwarded-For': '198.51.100.10', 'X-Forwarded-For': '203.0.113.250' });
+      assert.equal(blocked.status, 429);
+      assert.equal(blocked.headers.get('retry-after'), '900');
+      assert.equal((await reg({ 'X-Vercel-Forwarded-For': '198.51.100.11' })).status, 400, 'IP khác: giới hạn riêng');
+      assertApiSecurityHeaders(blocked.headers, 'vercel 429', true);
     } finally {
       console.log = original;
     }

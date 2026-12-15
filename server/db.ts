@@ -7,6 +7,9 @@
  *   MỘT LẦN; nếu chưa migrate / thiếu migration / schema lệch ⇒ DatabaseSchemaError.
  * - Kết nối ở xa bắt buộc TLS có xác thực chứng chỉ (server/database/connection.ts).
  * - Interface AccountStore và hành vi nghiệp vụ giữ nguyên như trước.
+ * - B1-T6 (K6): AccountStore THÊM 3 thao tác nguyên tử (changePasswordAtomic, resetPasswordWithToken,
+ *   verifyEmailWithToken); các phương thức cũ giữ nguyên. createSession dọn thêm token hết hạn và
+ *   bộ đếm rate limit không còn tác dụng.
  */
 import pg from 'pg';
 import { caSourceFromEnv, resolvePostgresConnection, type PostgresConnectionConfig } from './database/connection.ts';
@@ -79,6 +82,26 @@ export interface UpdateProfileInput {
 
 export type AuthTokenPurpose = 'password_reset' | 'email_verification';
 
+/** K6 (B1-T6): đổi mật khẩu trong MỘT transaction. */
+export interface ChangePasswordInput {
+  userId: string;
+  /** Hash mật khẩu mà route đã dùng để xác minh "mật khẩu hiện tại". Nếu đã đổi ⇒ không cập nhật. */
+  expectedPasswordHash: string;
+  /** Phiên đang thực hiện yêu cầu: phải còn hiệu lực, và là phiên DUY NHẤT được giữ lại. */
+  keepSessionTokenHash: string;
+  passwordSalt: string;
+  passwordHash: string;
+  /** Bộ đếm sai mật khẩu được xóa khi đổi thành công (như trước). */
+  clearRateLimitKey: string;
+}
+
+/**
+ * 'changed'                   – đã đổi mật khẩu, xóa bộ đếm, hủy mọi phiên khác.
+ * 'session_revoked'           – phiên hiện tại không còn (bị hủy đồng thời) ⇒ không thay đổi gì.
+ * 'current_password_changed'  – mật khẩu đã bị đổi đồng thời sau khi xác minh ⇒ không thay đổi gì.
+ */
+export type ChangePasswordOutcome = 'changed' | 'session_revoked' | 'current_password_changed';
+
 
 export interface AccountStore {
   readonly provider: 'postgresql' | 'sqlite';
@@ -128,6 +151,22 @@ export interface AccountStore {
     blockMs: number
   ): Promise<{ allowed: boolean; retryAfterSec: number }>;
   clearRateLimit(key: string): Promise<void>;
+
+  // --- K6 (B1-T6): nghiệp vụ mật khẩu/token nguyên tử. Lỗi ở bất kỳ bước nào ⇒ rollback toàn bộ. ---
+
+  /** Kiểm tra lại phiên + mật khẩu hiện tại, đổi mật khẩu, xóa bộ đếm, hủy các phiên khác. */
+  changePasswordAtomic(input: ChangePasswordInput): Promise<ChangePasswordOutcome>;
+  /**
+   * Kiểm tra lại token đặt lại mật khẩu (chưa dùng, chưa hết hạn, đúng mục đích), đánh dấu đã dùng,
+   * đổi mật khẩu, hủy MỌI phiên của tài khoản. Token không hợp lệ ⇒ null, không thay đổi gì.
+   */
+  resetPasswordWithToken(input: {
+    tokenHash: string;
+    passwordSalt: string;
+    passwordHash: string;
+  }): Promise<{ userId: string } | null>;
+  /** Kiểm tra lại và dùng token xác minh email, đánh dấu email đã xác minh. Token không hợp lệ ⇒ null. */
+  verifyEmailWithToken(tokenHash: string): Promise<{ user: StoredAccount | null } | null>;
 }
 
 interface RawUserRow {
@@ -191,6 +230,12 @@ function rowToStoredAccount(row: RawUserRow): StoredAccount {
 }
 
 const USER_EMAIL_UNIQUE = 'users_email_key';
+
+/**
+ * Dòng auth_rate_limits không bị chặn, có cửa sổ bắt đầu quá thời gian này ⇒ được dọn (B1-T6).
+ * PHẢI ≥ cửa sổ rate limit dài nhất đang dùng (hiện tại 15 phút).
+ */
+export const RATE_LIMIT_ROW_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Kiểm tra nhanh khả năng truy vấn database, dùng cho GET /api/health (B1-T5).
@@ -416,6 +461,24 @@ class PostgresAccountStore implements AccountStore, DatabaseHealthProbe {
     return res.rows[0] ? rowToStoredAccount(res.rows[0]) : null;
   }
 
+  /**
+   * Dọn dữ liệu xác thực KHÔNG CÒN TÁC DỤNG (chạy khi tạo phiên – đăng nhập/đăng ký – như trước T6 đã làm với sessions):
+   *   - sessions hết hạn (đã có từ trước);
+   *   - auth_tokens hết hạn (B1-T6): consumeAuthToken đã yêu cầu expires_at >= now nên không thể dùng được nữa;
+   *   - auth_rate_limits không bị chặn và có cửa sổ bắt đầu quá RATE_LIMIT_ROW_RETENTION_MS (B1-T6):
+   *     với mọi cửa sổ ≤ 24 giờ (hiện tại đều 15 phút), dòng như vậy tương đương "chưa có dòng"
+   *     (lần thử kế tiếp sẽ đặt lại attempts = 1), nên xóa không đổi hành vi rate limit.
+   * Không xóa user, phiên/token còn hiệu lực, hay bộ đếm đang có tác dụng.
+   */
+  private async purgeExpiredAuthData(now: number): Promise<void> {
+    await this.pool.query('DELETE FROM sessions WHERE expires_at < $1', [now]);
+    await this.pool.query('DELETE FROM auth_tokens WHERE expires_at < $1', [now]);
+    await this.pool.query(
+      'DELETE FROM auth_rate_limits WHERE blocked_until <= $1 AND window_start < $2',
+      [now, now - RATE_LIMIT_ROW_RETENTION_MS]
+    );
+  }
+
   async createSession(
     userId: string,
     tokenHash: string,
@@ -423,7 +486,7 @@ class PostgresAccountStore implements AccountStore, DatabaseHealthProbe {
   ): Promise<void> {
     await this.init();
     const now = Date.now();
-    await this.pool.query('DELETE FROM sessions WHERE expires_at < $1', [now]);
+    await this.purgeExpiredAuthData(now);
     await this.pool.query(
       'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1, $2, $3, $4)',
       [tokenHash, userId, expiresAt, now]
@@ -575,6 +638,102 @@ class PostgresAccountStore implements AccountStore, DatabaseHealthProbe {
     await this.pool.query('DELETE FROM auth_rate_limits WHERE limit_key = $1', [
       key,
     ]);
+  }
+
+  // -------------------------------------------------------------------------
+  // K6 (B1-T6) – nghiệp vụ mật khẩu/token trong MỘT transaction.
+  // Thứ tự khóa thống nhất: dòng users (FOR UPDATE) TRƯỚC, rồi tới auth_tokens/sessions – giống
+  // createAuthToken – để các yêu cầu đồng thời được xếp hàng theo tài khoản và không gây deadlock.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Khóa tài khoản sở hữu token rồi dùng token (kiểm tra lại: đúng mục đích, chưa dùng, chưa hết hạn).
+   * Trả về userId nếu dùng được, ngược lại null.
+   */
+  private async lockOwnerAndConsumeToken(
+    client: pg.PoolClient,
+    purpose: AuthTokenPurpose,
+    tokenHash: string
+  ): Promise<string | null> {
+    const owner = await client.query<{ user_id: string }>(
+      'SELECT user_id FROM auth_tokens WHERE token_hash = $1 AND purpose = $2',
+      [tokenHash, purpose]
+    );
+    const userId = owner.rows[0]?.user_id;
+    if (!userId) return null;
+    await client.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    const now = Date.now();
+    const consumed = await client.query(
+      `UPDATE auth_tokens
+       SET used_at = $1
+       WHERE token_hash = $2 AND purpose = $3 AND user_id = $4 AND used_at IS NULL AND expires_at >= $1
+       RETURNING user_id`,
+      [now, tokenHash, purpose, userId]
+    );
+    return consumed.rowCount === 1 ? userId : null;
+  }
+
+  async changePasswordAtomic(input: ChangePasswordInput): Promise<ChangePasswordOutcome> {
+    await this.init();
+    return this.withTransaction(async (client) => {
+      const now = Date.now();
+      const user = await client.query<{ password_hash: string }>(
+        'SELECT password_hash FROM users WHERE id = $1 FOR UPDATE',
+        [input.userId]
+      );
+      if (!user.rows[0]) return 'session_revoked';
+      const session = await client.query(
+        'SELECT 1 FROM sessions WHERE token_hash = $1 AND user_id = $2 AND expires_at >= $3',
+        [input.keepSessionTokenHash, input.userId, now]
+      );
+      if (session.rowCount !== 1) return 'session_revoked';
+      if (user.rows[0].password_hash !== input.expectedPasswordHash) {
+        return 'current_password_changed';
+      }
+      await client.query(
+        'UPDATE users SET password_salt = $1, password_hash = $2, updated_at = $3 WHERE id = $4',
+        [input.passwordSalt, input.passwordHash, now, input.userId]
+      );
+      await client.query('DELETE FROM auth_rate_limits WHERE limit_key = $1', [
+        input.clearRateLimitKey,
+      ]);
+      await client.query('DELETE FROM sessions WHERE user_id = $1 AND token_hash != $2', [
+        input.userId,
+        input.keepSessionTokenHash,
+      ]);
+      return 'changed';
+    });
+  }
+
+  async resetPasswordWithToken(input: {
+    tokenHash: string;
+    passwordSalt: string;
+    passwordHash: string;
+  }): Promise<{ userId: string } | null> {
+    await this.init();
+    return this.withTransaction(async (client) => {
+      const userId = await this.lockOwnerAndConsumeToken(client, 'password_reset', input.tokenHash);
+      if (!userId) return null;
+      await client.query(
+        'UPDATE users SET password_salt = $1, password_hash = $2, updated_at = $3 WHERE id = $4',
+        [input.passwordSalt, input.passwordHash, Date.now(), userId]
+      );
+      await client.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+      return { userId };
+    });
+  }
+
+  async verifyEmailWithToken(tokenHash: string): Promise<{ user: StoredAccount | null } | null> {
+    await this.init();
+    return this.withTransaction(async (client) => {
+      const userId = await this.lockOwnerAndConsumeToken(client, 'email_verification', tokenHash);
+      if (!userId) return null;
+      const res = await client.query<RawUserRow>(
+        'UPDATE users SET email_verified = TRUE, updated_at = $1 WHERE id = $2 RETURNING *',
+        [Date.now(), userId]
+      );
+      return { user: res.rows[0] ? rowToStoredAccount(res.rows[0]) : null };
+    });
   }
 }
 

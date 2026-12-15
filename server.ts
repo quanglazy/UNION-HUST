@@ -3,6 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import { EnvConfigError, loadServerEnv } from './server/config/env.ts';
 import { createApp } from './server/createApp.ts';
+import { createSpaSecurityHeaders } from './server/middleware/securityHeaders.ts';
 import {
   DatabaseConfigError,
   DatabaseSchemaError,
@@ -20,10 +21,15 @@ async function startServer() {
   const IS_PROD = process.env.NODE_ENV === 'production';
 
   // Kết nối PostgreSQL và kiểm tra migration/schema MỘT LẦN trước khi nhận request.
-  const { app, store } = await createApp();
+  // K4 (B1-T6): server.ts nhận kết nối trực tiếp ⇒ IP client = địa chỉ socket (mặc định 'socket'),
+  // không tin X-Forwarded-For. HSTS chỉ ở production.
+  const { app, store } = await createApp({ hsts: IS_PROD });
   if ('label' in store) {
     console.log(`[db] PostgreSQL sẵn sàng: ${String(store.label)} – migration và schema hợp lệ.`);
   }
+
+  // B1-T6: security headers cho trang giao diện (CSP ở chế độ report-only). Gắn SAU các route /api.
+  app.use(createSpaSecurityHeaders({ dev: !IS_PROD, hsts: IS_PROD }));
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

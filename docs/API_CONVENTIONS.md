@@ -1,25 +1,27 @@
 # Quy ước API – UNION HUST
 
-> Phạm vi: B1-T4, cập nhật B1-T5. Áp dụng cho API hiện có và là chuẩn cho API mới ở B2–B9.
+> Phạm vi: B1-T4, cập nhật B1-T5 và B1-T6. Áp dụng cho API hiện có và là chuẩn cho API mới ở B2–B9.
 > Danh sách endpoint và hợp đồng chi tiết: `docs/API_CONTRACT.md`. Kiểm thử: `server/api.contract.test.ts` (qua `createApp`), `server/server.integration.test.ts` (qua `server.ts` dev/production và `api/index.ts`).
 > Mục đánh dấu **(hiện tại)** mô tả hành vi đang có; mục **(chuẩn cho API mới)** là quy ước đề xuất, chưa áp dụng lên API cũ để không đổi hợp đồng Frontend đang dùng.
 
-## 0. Tổ chức mã nguồn Backend (B1-T5)
+## 0. Tổ chức mã nguồn Backend (B1-T5, bổ sung B1-T6)
 
 ```
-server.ts                    điểm khởi chạy cục bộ: Vite (dev) hoặc dist/ (production) SAU các route /api
-api/index.ts                 điểm khởi chạy Vercel (vercel.json chuyển /api/* vào đây)
+server.ts                    điểm khởi chạy cục bộ/tự host: Vite (dev) hoặc dist/ (production) SAU các route /api;
+                             security header cho trang giao diện; IP client = địa chỉ socket
+api/index.ts                 điểm khởi chạy Vercel (vercel.json chuyển /api/* vào đây); IP client = header do Vercel ghi đè
 server/
-  createApp.ts               lắp ráp: request log → express.json → các router → 404 /api → xử lý lỗi
+  createApp.ts               lắp ráp: security header /api → request log → express.json → các router → 404 /api → xử lý lỗi
   routes/                    một file mỗi nhóm chức năng, đường dẫn viết đầy đủ (/api/...)
     auth.ts  account.ts  profile.ts  challenge.ts  health.ts  deps.ts (phụ thuộc dùng chung)
   middleware/
     csrf.ts                  chống CSRF cho route thay đổi dữ liệu
-    requestLog.ts            request ID + log truy cập
-    errorHandler.ts          404 /api + xử lý lỗi thống nhất (400/413/503/500)
+    securityHeaders.ts       helmet: header chặt cho /api, CSP report-only cho trang giao diện (B1-T6)
+    requestLog.ts            request ID + log truy cập (che đoạn đường dẫn giống token/email)
+    errorHandler.ts          404 /api + xử lý lỗi thống nhất (400/413/415/503/500)
   lib/                       hàm thuần dùng chung
-    credentials.ts  session.ts  profileRules.ts  publicAccount.ts  request.ts
-  db.ts                      AccountStore (PostgreSQL) – interface không đổi
+    credentials.ts  session.ts  profileRules.ts  publicAccount.ts  request.ts (IP/host tin cậy – K4)
+  db.ts                      AccountStore (PostgreSQL); B1-T6 thêm 3 thao tác nguyên tử (K6)
   database/                  kết nối, migration, kiểm tra schema, lỗi database
   email.ts  config/env.ts
 ```
@@ -37,7 +39,7 @@ server/
 
 ## 2. Request
 
-- Body là JSON (`Content-Type: application/json`), tối đa **700kb** (đủ cho ảnh đại diện dạng data URL ≤ 480.000 ký tự). JSON hỏng → `400`; vượt giới hạn → `413` (B1-T5).
+- Body là JSON UTF-8 (`Content-Type: application/json`), tối đa **700kb** (đủ cho ảnh đại diện dạng data URL ≤ 480.000 ký tự). JSON hỏng → `400`; vượt giới hạn → `413` (B1-T5). Bảng mã/kiểu nén không hỗ trợ → `415`; body không đọc được → `400` (B1-T6).
 - Trường sai kiểu được coi như không gửi (ví dụ email là số ⇒ "email không hợp lệ"; privacy không phải boolean ⇒ giữ giá trị cũ) **(hiện tại)**.
 - Chuỗi được `trim()`; email được chuyển chữ thường.
 - Frontend gửi qua một hàm duy nhất `apiRequest` (`src/utils/authApi.ts`): luôn kèm `credentials: 'include'` và header `X-Requested-With: XMLHttpRequest`.
@@ -47,15 +49,19 @@ server/
 Áp dụng cho **mọi** route `POST`/`PATCH`/`DELETE` (không áp dụng cho `GET`):
 
 1. Bắt buộc header `X-Requested-With: XMLHttpRequest` (đúng giá trị). Thiếu/sai ⇒ `403 { error }`.
-2. Nếu có header `Origin`: host của Origin phải trùng `X-Forwarded-Host` (nếu có) hoặc `Host`. Khác ⇒ `403`; Origin sai định dạng ⇒ `403`. Không có Origin ⇒ cho qua.
+2. Trình duyệt báo `Sec-Fetch-Site: cross-site` ⇒ `403` (B1-T6).
+3. Nếu có header `Origin`: host của Origin phải trùng **host của request** – `Host` khi chạy `server.ts`; `x-forwarded-host` do Vercel đặt (dự phòng `Host`) khi chạy `api/index.ts`. Khác, hoặc không xác định được host ⇒ `403`; Origin sai định dạng (kể cả `null`) ⇒ `403`. Không có Origin (công cụ không phải trình duyệt) ⇒ cho qua. Từ B1-T6, `server.ts` **không** tin `X-Forwarded-Host` do client gửi.
 
-Header tùy chỉnh buộc trình duyệt gửi preflight khi khác nguồn, và máy chủ không bật CORS, nên trang web khác không gửi được request có cookie.
+Header tùy chỉnh buộc trình duyệt gửi preflight khi khác nguồn, và máy chủ không bật CORS (không có header `Access-Control-Allow-*` nào), nên trang web khác không gửi được request có cookie. Thêm vào đó, cookie `SameSite=Lax` (B1-T6) không được trình duyệt gửi kèm request `POST/PATCH/DELETE` khác site.
 
 ## 4. Xác thực và phiên
 
 - Phiên là token ngẫu nhiên 32 byte (64 ký tự hex) trong cookie `union_session`; database chỉ lưu **SHA-256** của token.
-- Cookie: `Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=604800` (7 ngày, cố định, không gia hạn). Xóa phiên: cùng thuộc tính với `Max-Age=0`.
+- Cookie (B1-T6): `Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800` (7 ngày, cố định, không gia hạn). Xóa phiên: cùng thuộc tính với `Max-Age=0`. Trước B1-T6 là `SameSite=None; Partitioned` (cho trang chạy trong iframe khác site); website độc lập dùng `Lax`.
+- `Secure` luôn bật, kể cả local (trình duyệt coi `http://localhost` là ngữ cảnh an toàn). Truy cập bằng HTTP qua IP mạng LAN sẽ không đăng nhập được – có chủ đích, không nới lỏng (D6).
+- Chuyển tiếp từ cookie cũ (B1-T6): trình duyệt hỗ trợ CHIPS lưu cookie `Partitioned` tách biệt với cookie thường cùng tên (đã kiểm chứng trên Chrome). Vì vậy mỗi phản hồi đặt/xóa phiên gửi **trước** một `Set-Cookie` xóa cookie kiểu cũ; khi đọc phiên, thử mọi giá trị `union_session`; đăng xuất hủy phiên của mọi giá trị gửi lên. Có thể bỏ phần này 7 ngày sau khi triển khai B1-T6.
 - Đăng ký và đăng nhập cấp phiên mới; đăng xuất xóa phiên hiện tại; đổi mật khẩu xóa các phiên **khác**; đặt lại mật khẩu xóa **mọi** phiên.
+- Nghiệp vụ nhiều bước trên mật khẩu/token (đổi mật khẩu, đặt lại mật khẩu, xác minh email) chạy trong **một transaction** và kiểm tra lại điều kiện (token chưa dùng/chưa hết hạn, phiên còn hiệu lực, mật khẩu chưa bị đổi) **bên trong** transaction (B1-T6, K6). Thứ tự khóa thống nhất: dòng `users` (`FOR UPDATE`) trước, rồi `auth_tokens`/`sessions`. Băm mật khẩu (scrypt) chạy **trước** transaction để không giữ khóa lâu. API mới có nhiều bước ghi phải theo cùng quy ước.
 - Không phải route nào cũng cần phiên. Route **công khai** thay đổi dữ liệu (`register`, `login`, `logout`, `forgot-password`, `reset-password`, `verify-email`) không cần cookie nhưng **vẫn bắt buộc** header chống CSRF. Bảng phân loại: `API_CONTRACT.md` mục 1.
 - Route cần đăng nhập trả `401 { error }` khi không có phiên hợp lệ. Riêng `GET /api/auth/me` luôn trả `200` với `authenticated: true|false`.
 - Frontend: `401` từ route **không** thuộc danh sách công khai ⇒ phát sự kiện `union:session-expired` ⇒ về `/login` kèm thông báo hết phiên. Vì vậy **lỗi nghiệp vụ của người đã đăng nhập không được dùng `401`** (ví dụ sai mật khẩu hiện tại khi đổi mật khẩu trả `400`).
@@ -84,36 +90,44 @@ Header tùy chỉnh buộc trình duyệt gửi preflight khi khác nguồn, và
 
 | Mã | Khi nào |
 |---|---|
-| `400` | Dữ liệu không hợp lệ; JSON sai định dạng (B1-T5); token xác minh/đặt lại không hợp lệ; sai mật khẩu hiện tại |
+| `400` | Dữ liệu không hợp lệ; JSON sai định dạng (B1-T5); body không đọc được, tham số `%` sai (B1-T6); token xác minh/đặt lại không hợp lệ; sai mật khẩu hiện tại |
 | `401` | Cần đăng nhập; sai email/mật khẩu khi đăng nhập |
-| `403` | Thiếu/sai header chống CSRF; Origin không hợp lệ; truy cập tài khoản khác |
+| `403` | Thiếu/sai header chống CSRF; Origin không hợp lệ; `Sec-Fetch-Site: cross-site` (B1-T6); truy cập tài khoản khác |
 | `404` | Route `/api` không tồn tại hoặc sai method (B1-T5, mọi điểm khởi chạy); không tìm thấy tài nguyên (`POST /api/challenge/invite`) |
 | `409` | Xung đột: email đã đăng ký |
 | `413` | Body vượt 700kb (B1-T5) |
-| `429` | Vượt giới hạn tần suất; thông báo nêu số phút cần chờ |
+| `415` | Body dùng bảng mã ký tự hoặc kiểu nén không hỗ trợ (B1-T6) |
+| `429` | Vượt giới hạn tần suất; thông báo nêu số phút cần chờ; header `Retry-After` = số giây chờ thực tế (B1-T6) |
 | `500` | Lỗi không lường trước: `{ "error": "Đã xảy ra lỗi hệ thống. Vui lòng thử lại sau." }` |
 | `502` | Nhà cung cấp email từ chối/lỗi khi gửi lại email xác minh |
 | `503` | Database không khả dụng (`Hệ thống dữ liệu UNION HUST tạm thời không khả dụng…`); `GET /api/health` khi không sẵn sàng; hoặc chưa cấu hình dịch vụ email (kèm `emailServiceConfigured: false`) |
 
-Từ B1-T5 (K1–K3 đã sửa): JSON sai định dạng ⇒ `400`; body quá lớn ⇒ `413`; route `/api` không tồn tại ⇒ `404 { error }` JSON – ở `createApp`, server cục bộ, `server.ts` production và Vercel. Thứ tự xử lý: request log → đọc body (400/413) → route (CSRF 403 → đăng nhập 401 → dữ liệu 400 …) → 404 → xử lý lỗi (503/500).
+Từ B1-T5 (K1–K3 đã sửa): JSON sai định dạng ⇒ `400`; body quá lớn ⇒ `413`; route `/api` không tồn tại ⇒ `404 { error }` JSON – ở `createApp`, server cục bộ, `server.ts` production và Vercel. Thứ tự xử lý: security header → request log → đọc body (400/413/415) → route (CSRF 403 → đăng nhập 401 → dữ liệu 400 …) → 404 → xử lý lỗi (503/500).
 
 ## 8. Giới hạn tần suất
 
 - Lưu trong bảng `auth_rate_limits`, cập nhật nguyên tử (an toàn khi nhiều request đồng thời).
 - Mỗi request **được tính trước** khi xử lý; vượt ngưỡng ⇒ khóa 15 phút; trong thời gian khóa trả `429` kể cả khi dữ liệu đúng.
 - Ngưỡng hiện tại: xem bảng trong `API_CONTRACT.md` mục 1. Không thay đổi ngưỡng khi chưa được phê duyệt.
+- `429` kèm `Retry-After` (giây, làm tròn lên, tối thiểu 1) – cùng giá trị dùng trong câu thông báo (B1-T6).
+- **IP client tin cậy (B1-T6, K4)** – `server/lib/request.ts`. Nguồn IP do **điểm khởi chạy** quyết định, không do biến môi trường (biến `VERCEL` chỉ có khi project bật "Enable access to System Environment Variables"):
+  - `server.ts` (local, tự host) – mặc định của `createApp`: IP = địa chỉ socket TCP (chuẩn hóa `::ffff:a.b.c.d` → `a.b.c.d`). Bỏ qua `X-Forwarded-For`, `X-Real-IP`, `X-Vercel-Forwarded-For`, `Forwarded`. Express `trust proxy` tắt. Nếu sau này đặt `server.ts` sau reverse proxy, phải bổ sung cấu hình proxy tin cậy (hiện mọi người dùng sẽ chung IP của proxy).
+  - `api/index.ts` (Vercel) – `createApp({ clientIpSource: 'vercel' })`: IP = `x-vercel-forwarded-for`, dự phòng `x-real-ip`. Theo tài liệu Vercel (https://vercel.com/docs/headers/request-headers), Vercel ghi đè `X-Forwarded-For` "to prevent IP spoofing"; hai header trên "identical to the x-forwarded-for header". Nhiều giá trị ⇒ chỉ lấy mục **cuối** (do proxy ghi). Thiếu hoặc không phải IP hợp lệ ⇒ dùng địa chỉ socket – mọi request như vậy chung **một** nhóm (chặt hơn, không bao giờ lỏng hơn). `trust proxy` = 1.
+- Dọn dữ liệu hết hạn (B1-T6): khi tạo phiên (đăng ký/đăng nhập) xóa phiên hết hạn, token email hết hạn, và dòng `auth_rate_limits` không bị chặn có cửa sổ bắt đầu quá 24 giờ (`RATE_LIMIT_ROW_RETENTION_MS`, phải ≥ cửa sổ dài nhất). Không có worker/lịch chạy.
 
 ## 9. Không làm lộ thông tin
 
-- Không phân biệt "email chưa đăng ký" và "sai mật khẩu" khi đăng nhập (cùng `401`, cùng thông báo).
-- Quên mật khẩu trả cùng phản hồi dù email có đăng ký hay không.
+- Không phân biệt "email chưa đăng ký" và "sai mật khẩu" khi đăng nhập (cùng `401`, cùng thông báo, **cùng thời gian xử lý** – email chưa đăng ký vẫn chạy scrypt với hash giả, B1-T6/K5).
+- Quên mật khẩu trả cùng phản hồi dù email có đăng ký hay không (lưu ý: thời gian xử lý còn khác nhau khi đã cấu hình email – `API_CONTRACT.md` mục 4, R1).
+- Liên kết trong email dựng từ `APP_URL`; nếu không đặt, từ host tin cậy của request (local: `Host`; Vercel: header do Vercel đặt) – không dùng `X-Forwarded-Host` do client gửi (B1-T6). Production nên đặt `APP_URL`.
 - Không trả hash/salt mật khẩu, token (kể cả dạng hash). Token email chỉ nằm trong liên kết gửi tới hộp thư; token phiên chỉ nằm trong cookie `HttpOnly`.
 
 ## 10. Request ID và log (B1-T5)
 
 - Mỗi request `/api` nhận một UUID, trả về trong header `X-Request-Id` (cả khi lỗi). Khi người dùng báo lỗi, dùng ID này để tìm log. ID **không** nằm trong body (không đổi hợp đồng).
 - Mỗi request ghi **một dòng**: `[http] METHOD /đường/dẫn STATUS 12ms rid=<uuid>` (5xx ghi ở mức lỗi). Lỗi ghi thêm dòng `[api] … rid=<uuid> thất bại: <tên lỗi> [mã]: <thông báo>`; health check lỗi ghi dòng `[health] …`.
-- **Không bao giờ ghi**: body, query string, cookie, header `Authorization`, mật khẩu, token, email, `detail` của lỗi PostgreSQL. Với JSON hỏng chỉ ghi loại lỗi (`entity.parse.failed`) vì thông báo của trình phân tích JSON có thể trích nội dung body.
+- **Không bao giờ ghi**: body, query string, cookie, header `Authorization`, mật khẩu, token, email, `detail` của lỗi PostgreSQL. Với lỗi đọc body chỉ ghi loại lỗi (`entity.parse.failed`, `charset.unsupported`, `request.aborted`…) vì thông báo của trình phân tích JSON có thể trích nội dung body.
+- Đoạn đường dẫn dài ≥ 32 ký tự (dạng token) hoặc chứa `@`/`%40` (email) được ghi thành `[redacted]` (B1-T6). Vì vậy **không thiết kế API đặt token/email trong đường dẫn**; dùng body.
 - Request không thuộc `/api` (trang giao diện, file tĩnh) không ghi log.
 - Không dùng thư viện logging; `createApp({ logger })` cho phép thay nơi ghi (kiểm thử dùng để thu và kiểm tra log).
 
@@ -122,7 +136,18 @@ Từ B1-T5 (K1–K3 đã sửa): JSON sai định dạng ⇒ `400`; body quá l�
 - `GET /api/health` (hợp đồng: `API_CONTRACT.md` mục 3.16): `200` khi truy vấn được database, `503` khi không (kể cả quá 3 giây). Chỉ chạy `SELECT 1`; không kiểm tra lại migration ở mỗi lần gọi.
 - Dùng cho giám sát/vận hành; không trả thông tin kết nối, phiên bản hay dữ liệu.
 
-## 12. Quy trình khi thêm hoặc sửa API
+## 12. Security header (B1-T6)
+
+- Dùng `helmet` (`server/middleware/securityHeaders.ts`).
+- **`/api`** (mọi điểm khởi chạy, mọi phản hồi kể cả lỗi): CSP **bắt buộc** `default-src 'none';base-uri 'none';form-action 'none';frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, COOP/CORP `same-origin`, `Origin-Agent-Cluster`, `X-DNS-Prefetch-Control: off`, `X-Permitted-Cross-Domain-Policies: none`, `X-XSS-Protection: 0`, không `X-Powered-By`. HSTS (`max-age=31536000; includeSubDomains`) khi `createApp({ hsts: true })`: `server.ts` production và `api/index.ts`.
+- **Trang giao diện và file tĩnh** do `server.ts` phục vụ: CSP ở chế độ **report-only** (`Content-Security-Policy-Report-Only`, trình duyệt chỉ báo vi phạm ra console), các header còn lại áp dụng bình thường; `X-Frame-Options: SAMEORIGIN`; `Referrer-Policy: strict-origin-when-cross-origin`.
+  - Production: `default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; script-src-attr 'none'; manifest-src 'self'`.
+  - Dev (Vite): thêm `'unsafe-inline'` cho script/style (React Refresh, CSS HMR) và `ws: wss:` cho WebSocket HMR.
+  - Không dùng `upgrade-insecure-requests` (bị bỏ qua trong report-only và sẽ chặn `http://localhost` khi bật bắt buộc).
+  - Thêm nguồn tài nguyên ngoài mới (CDN, API bên thứ ba, Ably ở B-sau) ⇒ cập nhật `spaCspDirectives` và kiểm thử lại.
+- Trên Vercel, trang giao diện do CDN của Vercel phục vụ, **không** qua Express ⇒ header của trang giao diện chưa áp dụng ở đó (cần `headers` trong `vercel.json`, chưa làm).
+
+## 13. Quy trình khi thêm hoặc sửa API
 
 1. Cập nhật `docs/API_CONTRACT.md` (bảng mục 1 + chi tiết mục 3) trong cùng commit.
 2. Thêm test vào `server/api.contract.test.ts`: thành công, dữ liệu không hợp lệ, chưa đăng nhập, không đủ quyền, CSRF và JSON hỏng (thêm vào danh sách `MUTATION_ROUTES`), rate limit nếu có.

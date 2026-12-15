@@ -11,22 +11,30 @@
  * - Không gửi email thật, không ra Internet: fetch tới api.resend.com bị chặn lại và ghi vào
  *   "hộp thư giả"; mọi địa chỉ ngoài 127.0.0.1 khác đều bị từ chối.
  * - Lỗi ĐÃ BIẾT chưa sửa KHÔNG được ghi thành hợp đồng: chúng được viết dưới dạng test "todo"
- *   mô tả hành vi ĐÚNG mong muốn (không làm hỏng bộ test khi chưa sửa). K1–K3 đã sửa ở B1-T5
- *   và trở thành test thường; K4 còn "todo" chờ T6.
+ *   mô tả hành vi ĐÚNG mong muốn (không làm hỏng bộ test khi chưa sửa). K1–K3 đã sửa ở B1-T5,
+ *   K4 ở B1-T6; tất cả đã trở thành test thường.
+ * - B1-T6: kiểm thử K4 (IP tin cậy), K5 (timing), K6 (transaction/đồng thời), Retry-After, cookie
+ *   SameSite=Lax, CSRF/CORS, security headers (helmet), D7, che dữ liệu trong log, dọn dữ liệu hết hạn.
  * - Mọi phản hồi VÀ mọi dòng log trong suốt bộ test được thu thập và quét ở cuối: không được chứa
  *   hash/salt mật khẩu, hash token, token phiên, token email, mật khẩu, cookie hay email.
  */
 import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
+import zlib from 'node:zlib';
 import type { Server } from 'node:http';
-import { createApp, SESSION_COOKIE_NAME } from './createApp.ts';
+import { createApp, type CreateAppOptions, SESSION_COOKIE_NAME } from './createApp.ts';
+import { normalizeIp } from './lib/request.ts';
 import { type AccountStore, createAccountStore } from './db.ts';
 import {
   API_NOT_FOUND_MESSAGE,
   DATABASE_UNAVAILABLE_MESSAGE,
+  INVALID_REQUEST_MESSAGE,
   MALFORMED_JSON_MESSAGE,
   PAYLOAD_TOO_LARGE_MESSAGE,
+  UNREADABLE_BODY_MESSAGE,
+  UNSUPPORTED_CHARSET_MESSAGE,
+  UNSUPPORTED_ENCODING_MESSAGE,
 } from './middleware/errorHandler.ts';
 import { runMigrations, silentLogger } from './database/migrator.ts';
 import {
@@ -108,6 +116,31 @@ async function startSeparateApp(appStore: AccountStore, healthTimeoutMs?: number
   };
 }
 
+/**
+ * B1-T6: chạy một app riêng trên CÙNG database kiểm thử với tùy chọn khác (chế độ IP 'vercel' như api/index.ts,
+ * hoặc bật HSTS). Phản hồi và log được đưa vào bộ quét dữ liệu nhạy cảm chung.
+ */
+async function startModeApp(opts: Pick<CreateAppOptions, 'clientIpSource' | 'hsts'>) {
+  const { app } = await createApp({ store, logger: captureLogger, ...opts });
+  const srv = await new Promise<Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  return {
+    url,
+    async call(method: string, urlPath: string, o: { body?: unknown; headers?: Record<string, string> } = {}) {
+      const headers: Record<string, string> = { ...(o.headers ?? {}) };
+      if (method !== 'GET') headers['X-Requested-With'] = 'XMLHttpRequest';
+      if (o.body !== undefined) headers['Content-Type'] = 'application/json';
+      const res = await realFetch(`${url}${urlPath}`, { method, headers, body: o.body !== undefined ? JSON.stringify(o.body) : undefined });
+      const text = await res.text();
+      collected.push({ where: `${method} ${urlPath} (app ${JSON.stringify(opts)}) → ${res.status}`, text });
+      return { status: res.status, text, headers: res.headers };
+    },
+    close: () => new Promise<void>((resolve) => srv.close(() => resolve())),
+  };
+}
+
 /** Store giả tối thiểu cho health check: chỉ init() và ping() được gọi. */
 function fakeStore(ping: () => Promise<void>, init: () => Promise<void> = async () => {}): AccountStore {
   return { provider: 'postgresql', init, ping, close: async () => {} } as unknown as AccountStore;
@@ -131,7 +164,10 @@ interface ApiResult {
   data: any;
   text: string;
   headers: Headers;
+  /** Set-Cookie của cookie phiên hiện hành (không tính Set-Cookie xóa cookie kiểu cũ – B1-T6). */
   setCookie: string | null;
+  /** Mọi Set-Cookie của phản hồi, đúng thứ tự. */
+  setCookies: string[];
   cookie: string | null;
 }
 
@@ -148,7 +184,7 @@ async function api(
   } = {}
 ): Promise<ApiResult> {
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
-  if (opts.body !== undefined || opts.rawBody !== undefined) headers['Content-Type'] = 'application/json';
+  if ((opts.body !== undefined || opts.rawBody !== undefined) && !('Content-Type' in headers)) headers['Content-Type'] = 'application/json';
   if ((opts.csrf ?? method !== 'GET')) headers['X-Requested-With'] = 'XMLHttpRequest';
   if (opts.cookie) headers['Cookie'] = opts.cookie;
   if (opts.origin) headers['Origin'] = opts.origin;
@@ -161,7 +197,10 @@ async function api(
   let data: any = null;
   try { data = JSON.parse(text); } catch { data = null; }
   collected.push({ where: `${method} ${path} → ${res.status}`, text });
-  const setCookie = res.headers.get('set-cookie');
+  const setCookies = res.headers.getSetCookie();
+  // B1-T6: phản hồi đặt/xóa phiên kèm TRƯỚC một Set-Cookie xóa cookie kiểu cũ (SameSite=None; Partitioned).
+  const setCookie =
+    setCookies.filter((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`) && !c.includes('Partitioned')).at(-1) ?? null;
   const m = setCookie?.match(new RegExp(`${SESSION_COOKIE_NAME}=([^;]*)`));
   return {
     status: res.status,
@@ -169,6 +208,7 @@ async function api(
     text,
     headers: res.headers,
     setCookie,
+    setCookies,
     cookie: m && m[1] ? `${SESSION_COOKIE_NAME}=${m[1]}` : null,
   };
 }
@@ -241,20 +281,30 @@ function assertPublicUser(user: any) {
   assert.equal(typeof user.updatedAt, 'number');
 }
 
+// B1-T6: SameSite=Lax (website độc lập), bỏ Partitioned; HttpOnly + Secure giữ nguyên (trước T6: SameSite=None; Partitioned).
+const LEGACY_COOKIE_CLEAR = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`;
+
+function assertLegacyCookieClearedFirst(r: ApiResult) {
+  assert.equal(r.setCookies.length, 2, `mong đúng 2 Set-Cookie: ${JSON.stringify(r.setCookies)}`);
+  assert.equal(r.setCookies[0], LEGACY_COOKIE_CLEAR, 'Set-Cookie đầu tiên xóa cookie phiên kiểu cũ (Partitioned)');
+  assert.equal(r.setCookies[1], r.setCookie);
+}
+
 function assertSessionCookieSet(r: ApiResult) {
   assert.ok(r.setCookie, 'thiếu Set-Cookie');
   const value = r.cookie?.split('=')[1] ?? '';
   assert.match(value, /^[0-9a-f]{64}$/, 'token phiên 32 byte ngẫu nhiên dạng hex');
-  for (const attr of ['Path=/', 'HttpOnly', 'Secure', 'SameSite=None', 'Partitioned', `Max-Age=${SESSION_MAX_AGE_SECONDS}`]) {
-    assert.ok(r.setCookie!.includes(attr), `cookie thiếu thuộc tính ${attr}: ${r.setCookie}`);
-  }
+  assert.equal(
+    r.setCookie,
+    `${SESSION_COOKIE_NAME}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}`
+  );
+  assertLegacyCookieClearedFirst(r);
 }
 
 function assertSessionCookieCleared(r: ApiResult) {
   assert.ok(r.setCookie, 'thiếu Set-Cookie xóa phiên');
-  assert.ok(r.setCookie!.startsWith(`${SESSION_COOKIE_NAME}=;`), r.setCookie!);
-  assert.ok(r.setCookie!.includes('Max-Age=0'));
-  assert.ok(r.setCookie!.includes('HttpOnly'));
+  assert.equal(r.setCookie, `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
+  assertLegacyCookieClearedFirst(r);
 }
 
 async function me(cookie?: string | null) {
@@ -1317,6 +1367,580 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
   });
 
   // =========================================================================
+  // =========================================================================
+  // B1-T6 – Backend Security Hardening
+  // =========================================================================
+  describe('B1-T6 – K4: IP client đáng tin cậy và rate limit', () => {
+    const SPOOF_HEADER_SETS = (i: number): Record<string, string> => ({
+      'X-Forwarded-For': `203.0.113.${i}, 198.51.100.${i}`,
+      'X-Real-IP': `192.0.2.${i}`,
+      'X-Vercel-Forwarded-For': `198.18.0.${i}`,
+      Forwarded: `for=192.0.2.${i}`,
+    });
+
+    it('K4: header X-Forwarded-For do client tự đặt không vượt được giới hạn đăng ký theo IP (trước T6: vượt được; trước đây là test "todo")', async () => {
+      for (let i = 0; i < 10; i++) {
+        assert.equal((await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } })).status, 400);
+      }
+      const spoofed = await api('POST', '/api/auth/register', {
+        headers: { 'X-Forwarded-For': '203.0.113.77' },
+        body: { email: 'x@gmail.com' },
+      });
+      assertErrorBody(spoofed, 429);
+    });
+
+    it('K4 (local): mọi header IP giả mạo đều bị bỏ qua – đăng ký, đăng nhập, quên mật khẩu đều bị giới hạn; chỉ có MỘT khóa rate limit theo địa chỉ socket', async () => {
+      for (let i = 1; i <= 10; i++) {
+        assert.equal((await api('POST', '/api/auth/register', { headers: SPOOF_HEADER_SETS(i), body: { email: 'x@gmail.com' } })).status, 400);
+      }
+      assertErrorBody(await api('POST', '/api/auth/register', { headers: SPOOF_HEADER_SETS(99), body: { email: 'x@gmail.com' } }), 429);
+
+      const u = await registerUser();
+      for (let i = 1; i <= 5; i++) {
+        assert.equal((await api('POST', '/api/auth/login', { headers: SPOOF_HEADER_SETS(i), body: { email: u.email, password: `Sai${i}Pass2026` } })).status, 401);
+      }
+      assertErrorBody(await api('POST', '/api/auth/login', { headers: SPOOF_HEADER_SETS(42), body: { email: u.email, password: u.password } }), 429);
+
+      for (let i = 1; i <= 5; i++) {
+        assert.equal((await api('POST', '/api/auth/forgot-password', { headers: SPOOF_HEADER_SETS(i), body: { email: 'x@gmail.com' } })).status, 400);
+      }
+      assertErrorBody(await api('POST', '/api/auth/forgot-password', { headers: SPOOF_HEADER_SETS(7), body: { email: nextEmail() } }), 429);
+
+      // Mọi request (dù gửi header IP nào) chỉ tạo khóa theo địa chỉ socket 127.0.0.1.
+      const keys = (await sql<{ limit_key: string }>('SELECT limit_key FROM auth_rate_limits ORDER BY limit_key')).map((r) => r.limit_key);
+      assert.deepEqual(keys, ['forgot:127.0.0.1', `login:127.0.0.1:${u.email}`, 'register:127.0.0.1']);
+    });
+
+    it('K4: rate limit chính xác dưới nhiều request ĐỒNG THỜI có header IP khác nhau: đăng ký đúng 10, đăng nhập đúng 5, quên mật khẩu đúng 5', async () => {
+      const reg = await Promise.all(Array.from({ length: 15 }, (_, i) =>
+        api('POST', '/api/auth/register', { headers: SPOOF_HEADER_SETS(i + 1), body: { email: 'x@gmail.com' } })));
+      assert.equal(reg.filter((r) => r.status === 400).length, 10);
+      assert.equal(reg.filter((r) => r.status === 429).length, 5);
+      for (const r of reg.filter((x) => x.status === 429)) assert.match(r.headers.get('retry-after') ?? '', /^\d+$/);
+
+      const u = await registerUser();
+      const login = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+        api('POST', '/api/auth/login', { headers: SPOOF_HEADER_SETS(i + 1), body: { email: u.email, password: `Sai${i}Pass2026` } })));
+      assert.equal(login.filter((r) => r.status === 401).length, 5);
+      assert.equal(login.filter((r) => r.status === 429).length, 3);
+
+      const forgot = await Promise.all(Array.from({ length: 7 }, (_, i) =>
+        api('POST', '/api/auth/forgot-password', { headers: SPOOF_HEADER_SETS(i + 1), body: { email: 'x@gmail.com' } })));
+      assert.equal(forgot.filter((r) => r.status === 400).length, 5);
+      assert.equal(forgot.filter((r) => r.status === 429).length, 2);
+    });
+
+    it('K4: chuẩn hóa địa chỉ IP (IPv4-mapped IPv6, chữ hoa IPv6, ngoặc vuông); giá trị không phải IP → null', () => {
+      assert.equal(normalizeIp('::ffff:127.0.0.1'), '127.0.0.1');
+      assert.equal(normalizeIp(' 198.51.100.7 '), '198.51.100.7');
+      assert.equal(normalizeIp('2001:DB8::1'), '2001:db8::1');
+      assert.equal(normalizeIp('[2001:db8::2]'), '2001:db8::2');
+      for (const bad of ['', 'unknown', '999.1.1.1', '1.2.3', 'evil.example.com', '1.2.3.4:80', '<script>', undefined, null]) {
+        assert.equal(normalizeIp(bad as string), null, String(bad));
+      }
+    });
+
+    it('K4 (chế độ Vercel – api/index.ts): IP từ x-vercel-forwarded-for (dự phòng x-real-ip); X-Forwarded-For bị bỏ qua; nhiều giá trị → lấy mục cuối; header thiếu/không hợp lệ → chung một nhóm', async () => {
+      const v = await startModeApp({ clientIpSource: 'vercel' });
+      try {
+        const reg = (headers: Record<string, string>) => v.call('POST', '/api/auth/register', { body: { email: 'x@gmail.com' }, headers });
+        for (let i = 0; i < 10; i++) {
+          assert.equal((await reg({ 'X-Vercel-Forwarded-For': '198.51.100.1', 'X-Forwarded-For': `203.0.113.${i}` })).status, 400);
+        }
+        assert.equal((await reg({ 'X-Vercel-Forwarded-For': '198.51.100.1', 'X-Forwarded-For': '203.0.113.200' })).status, 429, 'X-Forwarded-For không đổi được khóa');
+        assert.equal((await reg({ 'X-Vercel-Forwarded-For': '203.0.113.9, 198.51.100.1' })).status, 429, 'mục cuối là IP do proxy ghi');
+        assert.equal((await reg({ 'X-Vercel-Forwarded-For': '::ffff:198.51.100.1' })).status, 429);
+        assert.equal((await reg({ 'X-Real-IP': '198.51.100.1' })).status, 429, 'x-real-ip dự phòng khi thiếu x-vercel-forwarded-for');
+        assert.equal((await reg({ 'X-Vercel-Forwarded-For': '198.51.100.2' })).status, 400, 'IP khác có giới hạn riêng');
+
+        // Header thiếu hoặc không hợp lệ: không tạo được khóa mới – tất cả chung nhóm địa chỉ socket.
+        const junk = ['not-an-ip', '999.1.1.1', '', 'evil.example.com', '1.2.3.4, rác'];
+        for (let i = 0; i < 10; i++) {
+          const value = junk[i % junk.length];
+          const r = await reg(value ? { 'X-Vercel-Forwarded-For': value, 'X-Forwarded-For': `203.0.113.${i}` } : {});
+          assert.equal(r.status, 400, `lần ${i + 1}`);
+        }
+        assert.equal((await reg({ 'X-Vercel-Forwarded-For': 'rác-khác' })).status, 429);
+        const keys = (await sql<{ limit_key: string }>("SELECT limit_key FROM auth_rate_limits WHERE limit_key LIKE 'register:%' ORDER BY limit_key")).map((r) => r.limit_key);
+        assert.deepEqual(keys, ['register:127.0.0.1', 'register:198.51.100.1', 'register:198.51.100.2']);
+      } finally {
+        await v.close();
+      }
+    });
+  });
+
+  describe('B1-T6 – Retry-After (D5)', () => {
+    it('mọi phản hồi 429 có Retry-After (giây) = thời gian chờ thực tế; thông báo giữ nguyên', async () => {
+      emailServiceOn();
+      const checks: ApiResult[] = [];
+      for (let i = 0; i < 10; i++) await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } });
+      checks.push(await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } }));
+      const u = await registerUser();
+      for (let i = 0; i < 5; i++) await api('POST', '/api/auth/login', { body: { email: u.email, password: `Sai${i}Pass2026` } });
+      checks.push(await api('POST', '/api/auth/login', { body: { email: u.email, password: u.password } }));
+      for (let i = 0; i < 5; i++) await api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: `Sai${i}Pass2026`, newPassword: STRONG_PW_2, confirmNewPassword: STRONG_PW_2 } });
+      checks.push(await api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: u.password, newPassword: STRONG_PW_2, confirmNewPassword: STRONG_PW_2 } }));
+      for (let i = 0; i < 5; i++) await api('POST', '/api/auth/forgot-password', { body: { email: 'x@gmail.com' } });
+      checks.push(await api('POST', '/api/auth/forgot-password', { body: { email: u.email } }));
+      for (let i = 0; i < 3; i++) await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie });
+      checks.push(await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie }));
+
+      for (const r of checks) {
+        assertErrorBody(r, 429);
+        assert.match(r.data.error, /15 phút/);
+        const seconds = Number(r.headers.get('retry-after'));
+        assert.ok(seconds >= 899 && seconds <= 900, `Retry-After = ${r.headers.get('retry-after')}`);
+      }
+    });
+
+    it('Retry-After giảm theo thời gian chờ còn lại (không phải hằng số)', async () => {
+      for (let i = 0; i < 11; i++) await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } });
+      await sql("UPDATE auth_rate_limits SET blocked_until = $1 WHERE limit_key = 'register:127.0.0.1'", [Date.now() + 125_000]);
+      const r = await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } });
+      assertErrorBody(r, 429);
+      const seconds = Number(r.headers.get('retry-after'));
+      assert.ok(seconds >= 124 && seconds <= 125, `Retry-After = ${seconds}`);
+      assert.match(r.data.error, /sau 3 phút/);
+      // Hết thời gian chặn và hết cửa sổ 15 phút → được xử lý lại (quy tắc rate limit giữ nguyên).
+      await sql("UPDATE auth_rate_limits SET blocked_until = $1, window_start = $2 WHERE limit_key = 'register:127.0.0.1'", [Date.now() - 1, Date.now() - 16 * 60_000]);
+      assert.equal((await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } })).status, 400, 'hết thời gian chờ → được xử lý lại');
+    });
+  });
+
+  describe('B1-T6 – K5: thời gian phản hồi đăng nhập', () => {
+    it('K5: email chưa đăng ký có thời gian xử lý tương đương sai mật khẩu (chạy scrypt với hash giả); cùng 401, cùng thông báo; không tạo dữ liệu', async () => {
+      const u = await registerUser();
+      const usersBefore = (await sql('SELECT count(*)::int AS n FROM users'))[0].n;
+      const timed = async (email: string) => {
+        const t0 = performance.now();
+        const r = await api('POST', '/api/auth/login', { body: { email, password: 'SaiMatKhau2026' } });
+        return { r, ms: performance.now() - t0 };
+      };
+      const known: number[] = [];
+      const unknown: number[] = [];
+      let message = '';
+      for (let i = 0; i < 14; i++) {
+        await clearRateLimits();
+        const a = await timed(u.email);
+        const b = await timed(nextEmail('ghost'));
+        assertErrorBody(a.r, 401);
+        assertErrorBody(b.r, 401);
+        assert.equal(a.r.data.error, b.r.data.error);
+        message = b.r.data.error;
+        if (i >= 2) { known.push(a.ms); unknown.push(b.ms); } // 2 vòng đầu: khởi động
+      }
+      const median = (xs: number[]) => [...xs].sort((x, y) => x - y)[Math.floor(xs.length / 2)];
+      const ratio = median(unknown) / median(known);
+      // Trước T6: ~0,1 (≈3ms so với ≈31ms). Ngưỡng rộng để không phụ thuộc tốc độ máy.
+      assert.ok(ratio > 0.6 && ratio < 1.6, `tỉ lệ trung vị chưa đăng ký / sai mật khẩu = ${ratio.toFixed(3)} (${median(unknown).toFixed(1)}ms / ${median(known).toFixed(1)}ms)`);
+      assert.ok(message.length > 0);
+      assert.equal((await sql('SELECT count(*)::int AS n FROM users'))[0].n, usersBefore, 'không tạo tài khoản giả');
+    });
+  });
+
+  describe('B1-T6 – K6: transaction cho nghiệp vụ mật khẩu và token', () => {
+    async function injectFailure(table: 'sessions' | 'users', userId: string, when: 'DELETE' | 'UPDATE') {
+      assert.match(userId, /^u-[0-9a-f]{20}$/);
+      await sql(`CREATE OR REPLACE FUNCTION k6_injected_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'k6 injected failure'; END $$`);
+      const condition = when === 'DELETE' ? `OLD.user_id = '${userId}'` : `NEW.id = '${userId}' AND NEW.email_verified AND NOT OLD.email_verified`;
+      await sql(`CREATE TRIGGER k6_injected_failure BEFORE ${when} ON ${table} FOR EACH ROW WHEN (${condition}) EXECUTE FUNCTION k6_injected_failure()`);
+      return async () => { await sql(`DROP TRIGGER IF EXISTS k6_injected_failure ON ${table}`); };
+    }
+    async function requestReset(email: string) {
+      const r = await api('POST', '/api/auth/forgot-password', { body: { email } });
+      assert.equal(r.status, 200, r.text);
+      return tokenFrom(lastEmailTo(email), '/reset-password');
+    }
+    const passwordHashOf = async (id: string) => (await sql('SELECT password_hash FROM users WHERE id = $1', [id]))[0].password_hash as string;
+    const sessionCount = async (id: string) => (await sql('SELECT count(*)::int AS n FROM sessions WHERE user_id = $1', [id]))[0].n as number;
+    const resetBody = (token: string, pw: string) => ({ token, newPassword: pw, confirmNewPassword: pw });
+
+    it('đặt lại mật khẩu: lỗi ở bước hủy phiên → 500 và ROLLBACK (token chưa bị dùng, mật khẩu không đổi, phiên còn); hết lỗi → token vẫn dùng được', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const token = await requestReset(u.email);
+      const hashBefore = await passwordHashOf(u.id);
+      const drop = await injectFailure('sessions', u.id, 'DELETE');
+      try {
+        const r = await api('POST', '/api/auth/reset-password', { body: resetBody(token, STRONG_PW_2) });
+        assertErrorBody(r, 500);
+        assert.equal(r.data.error, GENERIC_500);
+      } finally {
+        await drop();
+      }
+      assert.equal(await passwordHashOf(u.id), hashBefore, 'mật khẩu không được đổi');
+      assert.equal((await sql('SELECT used_at FROM auth_tokens WHERE user_id = $1 AND purpose = $2', [u.id, 'password_reset']))[0].used_at, null, 'token chưa bị đánh dấu đã dùng');
+      assert.equal((await me(u.cookie)).data.authenticated, true, 'phiên vẫn còn');
+      const ok = await api('POST', '/api/auth/reset-password', { body: resetBody(token, STRONG_PW_2) });
+      assert.equal(ok.status, 200, ok.text);
+      assert.equal((await me(u.cookie)).data.authenticated, false);
+      assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: STRONG_PW_2 } })).status, 200);
+    });
+
+    it('đổi mật khẩu: lỗi ở bước hủy phiên khác → 500 và ROLLBACK (mật khẩu không đổi, phiên khác còn, bộ đếm sai mật khẩu không bị xóa)', async () => {
+      const u = await registerUser();
+      const other = await api('POST', '/api/auth/login', { body: { email: u.email, password: u.password } });
+      assert.equal((await api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: 'SaiMatKhau2026', newPassword: STRONG_PW_2, confirmNewPassword: STRONG_PW_2 } })).status, 400);
+      const hashBefore = await passwordHashOf(u.id);
+      const drop = await injectFailure('sessions', u.id, 'DELETE');
+      try {
+        const r = await api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: u.password, newPassword: STRONG_PW_2, confirmNewPassword: STRONG_PW_2 } });
+        assertErrorBody(r, 500);
+      } finally {
+        await drop();
+      }
+      assert.equal(await passwordHashOf(u.id), hashBefore);
+      assert.equal((await me(other.cookie)).data.authenticated, true, 'phiên khác vẫn còn');
+      const counter = await sql('SELECT attempts FROM auth_rate_limits WHERE limit_key = $1', [`change-pw:${u.id}`]);
+      assert.equal(counter[0]?.attempts, 2, 'bộ đếm không bị xóa khi rollback');
+      const ok = await api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: u.password, newPassword: STRONG_PW_2, confirmNewPassword: STRONG_PW_2 } });
+      assert.equal(ok.status, 200);
+      assert.equal((await me(other.cookie)).data.authenticated, false);
+      assert.equal((await sql('SELECT count(*)::int AS n FROM auth_rate_limits WHERE limit_key = $1', [`change-pw:${u.id}`]))[0].n, 0);
+    });
+
+    it('xác minh email: lỗi khi đánh dấu đã xác minh → 500 và ROLLBACK (token chưa bị dùng); hết lỗi → xác minh được', async () => {
+      emailServiceOn();
+      const email = nextEmail();
+      await sql("DELETE FROM auth_rate_limits WHERE limit_key LIKE 'register:%'");
+      const reg = await api('POST', '/api/auth/register', { body: { email, password: STRONG_PW, confirmPassword: STRONG_PW } });
+      const token = tokenFrom(lastEmailTo(email), '/verify-email');
+      const drop = await injectFailure('users', reg.data.user.id, 'UPDATE');
+      try {
+        assertErrorBody(await api('POST', '/api/auth/verify-email', { body: { token } }), 500);
+      } finally {
+        await drop();
+      }
+      assert.equal((await sql('SELECT used_at FROM auth_tokens WHERE user_id = $1', [reg.data.user.id]))[0].used_at, null);
+      const ok = await api('POST', '/api/auth/verify-email', { body: { token } });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.data.user.emailVerified, true);
+    });
+
+    it('đồng thời: 5 yêu cầu đặt lại mật khẩu cùng một token → đúng 1 thành công; mật khẩu cuối cùng là của yêu cầu thành công; mọi phiên bị hủy', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const token = await requestReset(u.email);
+      const passwords = Array.from({ length: 5 }, (_, i) => `SongSong${i}Pass2026`);
+      const results = await Promise.all(passwords.map((pw) => api('POST', '/api/auth/reset-password', { body: resetBody(token, pw) })));
+      assert.equal(results.filter((r) => r.status === 200).length, 1, results.map((r) => r.status).join(','));
+      assert.equal(results.filter((r) => r.status === 400).length, 4);
+      const winner = passwords[results.findIndex((r) => r.status === 200)];
+      assert.equal(await sessionCount(u.id), 0);
+      for (const pw of passwords) {
+        await clearRateLimits();
+        const login = await api('POST', '/api/auth/login', { body: { email: u.email, password: pw } });
+        assert.equal(login.status, pw === winner ? 200 : 401, pw);
+      }
+    });
+
+    it('đồng thời: 4 yêu cầu đổi mật khẩu từ cùng phiên → đúng 1 thành công, còn lại 400 field "currentPassword" (như khi gửi tuần tự); mật khẩu cuối cùng khớp yêu cầu thành công', async () => {
+      const u = await registerUser();
+      const passwords = Array.from({ length: 4 }, (_, i) => `DongThoi${i}Pass2026`);
+      const results = await Promise.all(passwords.map((pw) =>
+        api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: u.password, newPassword: pw, confirmNewPassword: pw } })));
+      assert.equal(results.filter((r) => r.status === 200).length, 1, results.map((r) => r.status).join(','));
+      for (const r of results.filter((x) => x.status !== 200)) assertErrorBody(r, 400, 'currentPassword');
+      const winner = passwords[results.findIndex((r) => r.status === 200)];
+      assert.equal((await me(u.cookie)).data.authenticated, true, 'phiên hiện tại được giữ');
+      for (const pw of [...passwords, u.password]) {
+        await clearRateLimits();
+        assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: pw } })).status, pw === winner ? 200 : 401, pw);
+      }
+    });
+
+    it('đồng thời: 5 yêu cầu xác minh email cùng token → đúng 1 thành công', async () => {
+      emailServiceOn();
+      const email = nextEmail();
+      await sql("DELETE FROM auth_rate_limits WHERE limit_key LIKE 'register:%'");
+      await api('POST', '/api/auth/register', { body: { email, password: STRONG_PW, confirmPassword: STRONG_PW } });
+      const token = tokenFrom(lastEmailTo(email), '/verify-email');
+      const results = await Promise.all(Array.from({ length: 5 }, () => api('POST', '/api/auth/verify-email', { body: { token } })));
+      assert.equal(results.filter((r) => r.status === 200).length, 1);
+      assert.equal(results.filter((r) => r.status === 400).length, 4);
+    });
+
+    it('đồng thời: đặt lại mật khẩu song song với yêu cầu token mới và với đổi mật khẩu → không lỗi 500 (không deadlock); trạng thái cuối nhất quán', async () => {
+      emailServiceOn();
+      for (let round = 0; round < 6; round++) {
+        await clearRateLimits();
+        const u = await registerUser();
+        const token = await requestReset(u.email);
+        const pw = `VongLap${round}Pass2026`;
+        const [reset, forgot, change] = await Promise.all([
+          api('POST', '/api/auth/reset-password', { body: resetBody(token, pw) }),
+          api('POST', '/api/auth/forgot-password', { body: { email: u.email } }),
+          api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: u.password, newPassword: STRONG_PW_2, confirmNewPassword: STRONG_PW_2 } }),
+        ]);
+        assert.ok([200, 400].includes(reset.status), `reset ${reset.status} ${reset.text}`);
+        assert.equal(forgot.status, 200, forgot.text);
+        assert.ok([200, 400, 401].includes(change.status), `change ${change.status} ${change.text}`);
+        await clearRateLimits();
+        if (reset.status === 200) {
+          // Đặt lại thành công luôn hủy mọi phiên; mật khẩu cuối là mật khẩu đặt lại, trừ khi đổi mật khẩu commit SAU
+          // (không thể: phiên của yêu cầu đổi mật khẩu đã bị hủy ⇒ 401).
+          assert.equal(await sessionCount(u.id), 0);
+          assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: pw } })).status, 200);
+          assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: STRONG_PW_2 } })).status, 401);
+        } else {
+          assert.equal(change.status, 200, 'token bị thay bởi yêu cầu mới; đổi mật khẩu thành công');
+          assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: STRONG_PW_2 } })).status, 200);
+        }
+      }
+    });
+  });
+
+  describe('B1-T6 – cookie phiên, CSRF, CORS', () => {
+    it('cookie phiên: SameSite=Lax; HttpOnly; Secure; không Partitioned; xóa cookie kiểu cũ trước khi đặt cookie mới', async () => {
+      const u = await registerUser();
+      const login = await api('POST', '/api/auth/login', { body: { email: u.email, password: u.password } });
+      assertSessionCookieSet(login);
+      assert.ok(!login.setCookie!.includes('Partitioned'));
+      assert.ok(!login.setCookie!.includes('SameSite=None'));
+      const out = await api('POST', '/api/auth/logout', { cookie: login.cookie });
+      assertSessionCookieCleared(out);
+    });
+
+    it('chuyển tiếp cookie kiểu cũ: request gửi 2 giá trị union_session (cũ không hợp lệ + mới) vẫn đăng nhập; đăng xuất hủy phiên của MỌI giá trị gửi lên', async () => {
+      const u = await registerUser();
+      const second = await api('POST', '/api/auth/login', { body: { email: u.email, password: u.password } });
+      const bValue = second.cookie!.split('=')[1];
+      const aValue = u.cookie.split('=')[1];
+      const staleFirst = `${SESSION_COOKIE_NAME}=${'0'.repeat(64)}; ${SESSION_COOKIE_NAME}=${bValue}`;
+      assert.equal((await me(staleFirst)).data.authenticated, true);
+      const out = await api('POST', '/api/auth/logout', { cookie: `${SESSION_COOKIE_NAME}=${aValue}; ${SESSION_COOKIE_NAME}=${bValue}` });
+      assert.equal(out.status, 200);
+      assert.equal((await me(u.cookie)).data.authenticated, false);
+      assert.equal((await me(second.cookie)).data.authenticated, false);
+      assert.equal((await sql('SELECT count(*)::int AS n FROM sessions WHERE user_id = $1', [u.id]))[0].n, 0);
+    });
+
+    it('CSRF: Sec-Fetch-Site: cross-site → 403; same-origin vẫn được chấp nhận', async () => {
+      assertErrorBody(await api('POST', '/api/auth/logout', { headers: { 'Sec-Fetch-Site': 'cross-site' } }), 403);
+      assertErrorBody(await api('POST', '/api/auth/login', { headers: { 'Sec-Fetch-Site': 'cross-site' }, body: { email: nextEmail(), password: STRONG_PW } }), 403);
+      assert.equal((await api('POST', '/api/auth/logout', { headers: { 'Sec-Fetch-Site': 'same-origin' }, origin: `http://${host}` })).status, 200);
+    });
+
+    it('CSRF (local): X-Forwarded-Host do client gửi không giúp Origin lạ vượt kiểm tra (trước T6: được chấp nhận)', async () => {
+      const r = await api('POST', '/api/auth/logout', { origin: 'https://evil.example.com', headers: { 'X-Forwarded-Host': 'evil.example.com' } });
+      assertErrorBody(r, 403);
+    });
+
+    it('CSRF (chế độ Vercel): Origin so với x-forwarded-host do Vercel đặt; Origin lạ vẫn bị chặn', async () => {
+      const v = await startModeApp({ clientIpSource: 'vercel' });
+      try {
+        const ok = await v.call('POST', '/api/auth/logout', { headers: { Origin: 'https://union.example.vn', 'X-Forwarded-Host': 'union.example.vn' } });
+        assert.equal(ok.status, 200);
+        const bad = await v.call('POST', '/api/auth/logout', { headers: { Origin: 'https://evil.example.com', 'X-Forwarded-Host': 'union.example.vn' } });
+        assert.equal(bad.status, 403);
+      } finally {
+        await v.close();
+      }
+    });
+
+    it('không mở CORS: không có Access-Control-Allow-Origin kể cả với Origin lạ hoặc preflight', async () => {
+      const pre = await realFetch(`${baseUrl}/api/auth/login`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example.com', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type,x-requested-with' },
+      });
+      await pre.text();
+      assert.equal(pre.headers.get('access-control-allow-origin'), null);
+      assert.equal(pre.headers.get('access-control-allow-credentials'), null);
+      const r = await api('GET', '/api/auth/me', { origin: 'https://evil.example.com' });
+      assert.equal(r.headers.get('access-control-allow-origin'), null);
+    });
+
+    it('liên kết trong email (local, không có APP_URL) không dùng X-Forwarded-Host/Proto do client gửi', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const r = await api('POST', '/api/auth/forgot-password', { body: { email: u.email }, headers: { 'X-Forwarded-Host': 'evil.example.com', 'X-Forwarded-Proto': 'https' } });
+      assert.equal(r.status, 200);
+      const mail = lastEmailTo(u.email)!;
+      assert.ok(mail.text.includes(`http://${host}/reset-password?token=`), 'liên kết dựng từ Host thật');
+      assert.ok(!mail.text.includes('evil.example.com'));
+    });
+  });
+
+  describe('B1-T6 – security headers (helmet)', () => {
+    const API_CSP = "default-src 'none';base-uri 'none';form-action 'none';frame-ancestors 'none'";
+
+    function assertApiSecurityHeaders(h: Headers, where: string, hsts = false) {
+      assert.equal(h.get('content-security-policy'), API_CSP, where);
+      assert.equal(h.get('content-security-policy-report-only'), null, where);
+      assert.equal(h.get('x-frame-options'), 'DENY', where);
+      assert.equal(h.get('x-content-type-options'), 'nosniff', where);
+      assert.equal(h.get('referrer-policy'), 'no-referrer', where);
+      assert.equal(h.get('cross-origin-resource-policy'), 'same-origin', where);
+      assert.equal(h.get('cross-origin-opener-policy'), 'same-origin', where);
+      assert.equal(h.get('x-powered-by'), null, where);
+      assert.equal(h.get('strict-transport-security'), hsts ? 'max-age=31536000; includeSubDomains' : null, where);
+      assert.match(h.get('x-request-id') ?? '', UUID_RE, where);
+    }
+
+    it('mọi phản hồi /api (200, 400, 401, 403, 404, 413, 429, 500) có bộ security header chặt; không có X-Powered-By; không HSTS khi chạy local', async () => {
+      const u = await registerUser();
+      const cases: [string, ApiResult][] = [
+        ['GET me', await me(u.cookie)],
+        ['GET health', await api('GET', '/api/health')],
+        ['400', await api('POST', '/api/auth/login', { rawBody: '{"email":' })],
+        ['401', await api('GET', '/api/account/me')],
+        ['403', await api('POST', '/api/auth/logout', { csrf: false })],
+        ['404', await api('DELETE', '/api/khong-ton-tai')],
+        ['404 hoa', await api('GET', '/API/Khong-Ton-Tai')],
+        ['413', await api('POST', '/api/auth/register', { body: { pad: 'x'.repeat(720 * 1024) } })],
+      ];
+      for (let i = 0; i < 11; i++) await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } });
+      cases.push(['429', await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } })]);
+      for (const [where, r] of cases) assertApiSecurityHeaders(r.headers, where);
+      assert.equal(cases.find(([w]) => w === '429')![1].status, 429);
+    });
+
+    it('lỗi 500 cũng có security header', async () => {
+      const broken = fakeStore(async () => {});
+      (broken as any).findSession = async () => { throw new Error('lỗi nội bộ giả lập'); };
+      const lines: string[] = [];
+      const { app } = await createApp({ store: broken, logger: { info: (l) => { lines.push(l); }, error: (l) => { lines.push(l); } } });
+      const srv = await new Promise<Server>((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+      try {
+        const res = await realFetch(`http://127.0.0.1:${(srv.address() as AddressInfo).port}/api/auth/me`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${'a'.repeat(64)}` } });
+        collected.push({ where: 'GET /api/auth/me (store lỗi)', text: await res.text() });
+        assert.equal(res.status, 500);
+        assertApiSecurityHeaders(res.headers, '500');
+      } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    });
+
+    it('hsts: true (production / Vercel) → Strict-Transport-Security', async () => {
+      const v = await startModeApp({ hsts: true });
+      try {
+        const r = await v.call('GET', '/api/auth/me');
+        assertApiSecurityHeaders(r.headers, 'hsts', true);
+      } finally {
+        await v.close();
+      }
+    });
+  });
+
+  describe('B1-T6 – D7: lỗi đọc request đã phân loại', () => {
+    it('bảng mã ký tự không hỗ trợ → 415 (trước T6: 500); không thay đổi dữ liệu', async () => {
+      const before = (await sql('SELECT count(*)::int AS n FROM users'))[0].n;
+      for (const path of ['/api/auth/register', '/api/auth/login', '/api/profile/complete']) {
+        const r = await api('POST', path, { rawBody: '{"email":"a@sis.hust.edu.vn"}', headers: { 'Content-Type': 'application/json; charset=latin1' } });
+        assertErrorBody(r, 415);
+        assert.equal(r.data.error, UNSUPPORTED_CHARSET_MESSAGE);
+        assert.equal(r.setCookie, null);
+      }
+      assert.equal((await sql('SELECT count(*)::int AS n FROM users'))[0].n, before);
+    });
+
+    it('kiểu nén không hỗ trợ → 415; dữ liệu nén hỏng → 400; nén gzip hợp lệ vẫn được xử lý như trước', async () => {
+      const unsupported = await api('POST', '/api/auth/login', { rawBody: '{}', headers: { 'Content-Encoding': 'compress' } });
+      assertErrorBody(unsupported, 415);
+      assert.equal(unsupported.data.error, UNSUPPORTED_ENCODING_MESSAGE);
+
+      const corrupt = await realFetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'X-Requested-With': 'XMLHttpRequest' },
+        body: 'đây không phải gzip – BiMatTrongBody2026',
+      });
+      const corruptText = await corrupt.text();
+      collected.push({ where: 'POST login gzip hỏng', text: corruptText });
+      assert.equal(corrupt.status, 400);
+      assert.deepEqual(JSON.parse(corruptText), { error: UNREADABLE_BODY_MESSAGE });
+
+      const gz = await realFetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'X-Requested-With': 'XMLHttpRequest' },
+        body: zlib.gzipSync(JSON.stringify({ email: 'x@gmail.com', password: STRONG_PW })),
+      });
+      const gzText = await gz.text();
+      collected.push({ where: 'POST login gzip', text: gzText });
+      assert.equal(gz.status, 400);
+      assert.equal(JSON.parse(gzText).field, 'email');
+    });
+
+    it('tham số đường dẫn mã hóa % sai → 400 JSON (trước T6: 500)', async () => {
+      const u = await registerUser();
+      for (const path of ['/api/account/%E0%A4%A', '/api/account/%', '/api/profile/%ZZ']) {
+        const r = await api(path.startsWith('/api/profile') ? 'PATCH' : 'GET', path, { cookie: u.cookie, body: path.startsWith('/api/profile') ? {} : undefined });
+        assertErrorBody(r, 400);
+        assert.equal(r.data.error, INVALID_REQUEST_MESSAGE);
+      }
+    });
+
+    it('client ngắt kết nối giữa chừng khi gửi body → ghi log mức info (không phải lỗi 500), không lộ nội dung body', async () => {
+      const port = (server.address() as AddressInfo).port;
+      const marker = `NgatGiuaChung${Date.now()}`;
+      await new Promise<void>((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1', () => {
+          socket.write(`POST /api/auth/login HTTP/1.1\r\nHost: ${host}\r\nContent-Type: application/json\r\nX-Requested-With: XMLHttpRequest\r\nContent-Length: 500\r\n\r\n{"email":"${marker}`);
+          setTimeout(() => { socket.destroy(); resolve(); }, 100);
+        });
+        socket.on('error', reject);
+      });
+      const deadline = Date.now() + 3000;
+      while (!logLines.some((l) => l.includes('request.aborted')) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const line = logLines.find((l) => l.includes('request.aborted'));
+      assert.ok(line, 'có dòng log request.aborted');
+      assert.ok(!logLines.some((l) => l.includes(marker)), 'log không chứa nội dung body');
+      assert.ok(!logLines.some((l) => l.includes('request.aborted') && l.includes('thất bại')), 'không ghi như lỗi hệ thống');
+    });
+  });
+
+  describe('B1-T6 – log không lộ dữ liệu trong đường dẫn', () => {
+    it('đoạn đường dẫn giống token (≥ 32 ký tự) hoặc email bị che bằng [redacted]', async () => {
+      const token = 'ab'.repeat(32);
+      const email = 'lo.email.2026@sis.hust.edu.vn';
+      const r1 = await api('GET', `/api/auth/reset-password/${token}`);
+      const r2 = await api('GET', `/api/account/${encodeURIComponent(email)}`);
+      const r3 = await api('GET', `/api/account/${email}`);
+      assert.equal(r1.status, 404);
+      for (const r of [r1, r2, r3]) {
+        const rid = r.headers.get('x-request-id')!;
+        const line = logLines.find((l) => l.includes(rid));
+        assert.ok(line, `thiếu log cho ${rid}`);
+        assert.ok(line!.includes('[redacted]'), line);
+        assert.ok(!line!.includes(token) && !line!.includes('lo.email') && !line!.includes('%40'), line);
+      }
+      const normal = await api('GET', '/api/account/u-0123456789abcdef0123');
+      const normalLine = logLines.find((l) => l.includes(normal.headers.get('x-request-id')!));
+      assert.ok(normalLine!.includes('/api/account/u-0123456789abcdef0123'), 'đường dẫn bình thường giữ nguyên');
+    });
+  });
+
+  describe('B1-T6 – dọn dữ liệu xác thực hết hạn', () => {
+    it('khi tạo phiên: xóa phiên hết hạn, token hết hạn, bộ đếm rate limit cũ không còn tác dụng; GIỮ dữ liệu còn hiệu lực', async () => {
+      const u = await registerUser();
+      const now = Date.now();
+      const day = 24 * 60 * 60 * 1000;
+      await sql('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1, $2, $3, $4), ($5, $2, $6, $4)',
+        ['e'.repeat(64), u.id, now - 1000, now - 8 * day, 'f'.repeat(64), now + day]);
+      await sql(`INSERT INTO auth_tokens (token_hash, user_id, purpose, expires_at, used_at, created_at) VALUES
+        ($1, $4, 'password_reset', $5, NULL, $7), ($2, $4, 'email_verification', $5, $5, $7), ($3, $4, 'email_verification', $6, NULL, $7)`,
+        ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64), u.id, now - 1000, now + day, now - 2 * day]);
+      await sql(`INSERT INTO auth_rate_limits (limit_key, attempts, window_start, blocked_until) VALUES
+        ('cu-khong-con-tac-dung', 3, $1, 0), ('cu-dang-bi-chan', 6, $1, $2), ('moi', 2, $3, 0), ('cu-het-chan', 6, $1, $4)`,
+        [now - 2 * day, now + 60_000, now - 10 * 60_000, now - day]);
+
+      const login = await api('POST', '/api/auth/login', { body: { email: u.email, password: u.password } });
+      assert.equal(login.status, 200);
+
+      const sessions = (await sql('SELECT token_hash FROM sessions WHERE user_id = $1', [u.id])).map((r) => r.token_hash);
+      assert.ok(!sessions.includes('e'.repeat(64)), 'phiên hết hạn bị xóa');
+      assert.ok(sessions.includes('f'.repeat(64)), 'phiên còn hạn được giữ');
+      assert.equal((await me(u.cookie)).data.authenticated, true);
+      const tokens = (await sql('SELECT token_hash FROM auth_tokens WHERE user_id = $1', [u.id])).map((r) => r.token_hash);
+      assert.deepEqual(tokens, ['3'.repeat(64)], 'chỉ token còn hạn được giữ');
+      const keys = (await sql('SELECT limit_key FROM auth_rate_limits ORDER BY limit_key')).map((r) => r.limit_key);
+      assert.deepEqual(keys, ['cu-dang-bi-chan', 'moi', 'register:127.0.0.1'], 'chỉ bộ đếm còn tác dụng được giữ');
+      assert.equal((await sql('SELECT count(*)::int AS n FROM users WHERE id = $1', [u.id]))[0].n, 1);
+    });
+  });
+
   describe('Lỗi hệ thống và bảo mật dữ liệu phản hồi', () => {
     it('lỗi không lường trước → 500 { error } chung, không lộ thông tin nội bộ', async () => {
       const u = await registerUser();
@@ -1394,20 +2018,6 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
     });
   });
 
-  // =========================================================================
-  // LỖI ĐÃ BIẾT – mô tả hành vi ĐÚNG mong muốn, chưa phải hợp đồng hiện tại.
-  // Đánh dấu "todo": không làm hỏng bộ test khi chưa sửa; sẽ chuyển thành test thường khi sửa.
-  // =========================================================================
-  describe('Lỗi đã biết (todo – không phải hợp đồng)', () => {
-    it('K4: header X-Forwarded-For do client tự đặt không vượt được giới hạn đăng ký theo IP (hiện tại: vượt được) – xử lý ở T6', { todo: 'KNOWN-ISSUE K4 – T6' }, async () => {
-      for (let i = 0; i < 10; i++) {
-        assert.equal((await api('POST', '/api/auth/register', { body: { email: 'x@gmail.com' } })).status, 400);
-      }
-      const spoofed = await api('POST', '/api/auth/register', {
-        headers: { 'X-Forwarded-For': '203.0.113.77' },
-        body: { email: 'x@gmail.com' },
-      });
-      assertErrorBody(spoofed, 429);
-    });
-  });
+  // K4 (trước đây là test "todo" trong mục "Lỗi đã biết") đã được sửa ở B1-T6 và chuyển thành test thường
+  // trong mục "B1-T6 – K4" ở trên, giữ nguyên nội dung kiểm tra. Hiện không còn lỗi đã biết nào dạng "todo".
 });

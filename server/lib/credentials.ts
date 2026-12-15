@@ -1,6 +1,6 @@
 /**
  * Email HUST, mật khẩu và token: các quy tắc dùng chung cho nhóm route xác thực.
- * Giữ NGUYÊN hành vi từ createApp.ts trước B1-T5 (chỉ chuyển chỗ).
+ * Giữ NGUYÊN hành vi từ createApp.ts trước B1-T5 (chỉ chuyển chỗ); B1-T6 thêm xác minh mật khẩu giả (K5).
  */
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
@@ -33,6 +33,30 @@ export async function verifyPassword(
   const expected = Buffer.from(expectedHash, 'hex');
   if (actual.length !== expected.length) return false;
   return crypto.timingSafeEqual(actual, expected);
+}
+
+/**
+ * K5 (B1-T6) – giảm thiểu timing attack khi đăng nhập: email chưa đăng ký vẫn chạy MỘT lần scrypt
+ * với hash giả có CÙNG thuật toán và tham số (salt 16 byte hex, khóa 64 byte, N=16384, r=8, p=1)
+ * như tài khoản thật. Hash giả được tạo một lần trong bộ nhớ từ mật khẩu ngẫu nhiên; không ghi gì
+ * vào database. Kết quả luôn là false.
+ */
+let dummyCredentialPromise: Promise<{ salt: string; hash: string }> | null = null;
+
+export function prepareDummyCredential(): Promise<{ salt: string; hash: string }> {
+  if (!dummyCredentialPromise) {
+    dummyCredentialPromise = hashPassword(crypto.randomBytes(32).toString('hex')).catch((err) => {
+      dummyCredentialPromise = null;
+      throw err;
+    });
+  }
+  return dummyCredentialPromise;
+}
+
+export async function verifyAgainstDummyCredential(password: string): Promise<false> {
+  const dummy = await prepareDummyCredential();
+  await verifyPassword(password, dummy.salt, dummy.hash);
+  return false;
 }
 
 export function hashToken(rawToken: string): string {

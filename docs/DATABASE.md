@@ -122,6 +122,10 @@ Cùng tên bảng, tên cột và ý nghĩa. Khác biệt kiểu: cột cờ (`e
 | `20261214180000000_auth-baseline` | 4 bảng tài khoản, đúng như schema cũ. | Xóa 4 bảng (**mất dữ liệu**). |
 | `20261214180100000_sessions-expires-at-index` | Index `idx_sessions_expires_at` cho câu lệnh dọn phiên hết hạn chạy mỗi lần đăng nhập. | Xóa index (giữ dữ liệu). |
 
+**Dọn dữ liệu xác thực hết hạn (B1-T6, không đổi schema):** mỗi lần tạo phiên (đăng ký/đăng nhập), `PostgresAccountStore` xóa: phiên có `expires_at` < hiện tại (như trước); `auth_tokens` có `expires_at` < hiện tại (không còn dùng được); `auth_rate_limits` có `blocked_until` ≤ hiện tại **và** `window_start` cũ hơn 24 giờ (tương đương "chưa có dòng" với mọi cửa sổ ≤ 24 giờ). Không xóa user, phiên/token còn hiệu lực hay bộ đếm đang có tác dụng. Không có worker hay lịch chạy riêng.
+
+**Transaction (B1-T6, K6):** đổi mật khẩu, đặt lại mật khẩu, xác minh email chạy trong một transaction; khóa dòng `users` (`SELECT … FOR UPDATE`) trước rồi mới tới `auth_tokens`/`sessions` (cùng thứ tự với việc tạo token mới) để tránh deadlock.
+
 ### 4.2. Baseline và schema cũ
 
 Migration baseline xử lý 3 trường hợp:
@@ -159,7 +163,7 @@ Chạy bằng `bun run <lệnh>` (hoặc `npm run <lệnh>`). Tham số thêm đ
 | `db:migrate:create -- <ten-migration>` | Tạo file migration mới từ mẫu (không kết nối database). |
 | `test` | Chạy `test:unit` rồi `test:db`. |
 | `test:unit` | Kiểm thử đơn vị (không cần database). |
-| `test:db` | Kiểm thử migration, runtime PostgreSQL, E2E xác thực và API contract (cần `db:up`). Chạy **tuần tự** (`--test-concurrency=1`). **Xóa sạch database kiểm thử.** |
+| `test:db` | Kiểm thử migration, runtime PostgreSQL, E2E xác thực, API contract và kiểm thử qua server thật (`server.ts` dev/production, `api/index.ts`) (cần `db:up`). Chạy **tuần tự** (`--test-concurrency=1`). **Xóa sạch database kiểm thử.** Phần production với bản build thật chỉ chạy khi đã có `dist/` (`bun run build` trước), nếu không sẽ được bỏ qua (skip). |
 
 Tùy chọn: `--target=dev|test`, `--count=N`, `--all`, `--allow-remote --confirm-database=<tên>`, `--allow-destructive`.
 

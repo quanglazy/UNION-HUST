@@ -5,6 +5,8 @@ Tài liệu này dành cho giai đoạn triển khai Backend production (bằng 
 ## 1. Danh sách API đang hoạt động thật (`server/createApp.ts` lắp ráp, route trong `server/routes/`)
 Mọi route thay đổi dữ liệu (POST/PATCH) đều yêu cầu header `X-Requested-With: XMLHttpRequest` (CSRF guard). **Không phải** route nào cũng cần cookie phiên: `register`, `login`, `logout`, `forgot-password`, `reset-password`, `verify-email` là route công khai; các route còn lại (đổi mật khẩu, gửi lại email xác minh, tài khoản, quyền riêng tư, hồ sơ, lời mời 3 phút) cần cookie phiên `HttpOnly` và trả `401` khi thiếu. Phân loại đầy đủ và hợp đồng chi tiết: `docs/API_CONTRACT.md`; quy ước: `docs/API_CONVENTIONS.md`.
 
+Bảo mật Backend (B1-T6): cookie `union_session` là `HttpOnly; Secure; SameSite=Lax`; rate limit theo IP tin cậy (local: địa chỉ socket; Vercel: header do Vercel ghi đè – không tin `X-Forwarded-For` do client gửi); `429` có `Retry-After`; đổi/đặt lại mật khẩu và xác minh email chạy trong transaction; security header bằng `helmet` (CSP bắt buộc cho `/api`, report-only cho trang giao diện). API mới ở B2–B9 phải theo các quy ước này (`docs/API_CONVENTIONS.md` mục 3, 4, 8, 12).
+
 | Method & Endpoint | Chức năng | Trạng thái |
 |---|---|---|
 | `GET /api/auth/capabilities` | Trả về trạng thái cấu hình email & DB provider (`postgresql`) | Hoạt động thật |

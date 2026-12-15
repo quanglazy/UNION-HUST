@@ -2,9 +2,12 @@
  * Nhóm route xác thực: /api/auth/*
  * capabilities, me, register, login, logout, change-password, forgot/reset password, verify email.
  * Mã xử lý được chuyển NGUYÊN VẸN từ server/createApp.ts (B1-T5); hợp đồng: docs/API_CONTRACT.md.
+ * B1-T6: IP client tin cậy (K4, lib/request.ts), Retry-After cho 429, xác minh mật khẩu giả khi email
+ * chưa đăng ký (K5), đổi/đặt lại mật khẩu và xác minh email trong transaction (K6), đăng xuất hủy phiên
+ * của mọi cookie union_session gửi lên. Status, body và thông báo giữ nguyên.
  */
 import crypto from 'node:crypto';
-import express, { type Router } from 'express';
+import express, { type Response, type Router } from 'express';
 import { DuplicateEmailError } from '../database/errors.ts';
 import type { StoredAccount } from '../db.ts';
 import {
@@ -16,7 +19,9 @@ import {
   HUST_EMAIL_REGEX,
   hashPassword,
   hashToken,
+  prepareDummyCredential,
   validatePasswordStrength,
+  verifyAgainstDummyCredential,
   verifyPassword,
 } from '../lib/credentials.ts';
 import { DEFAULT_AVATAR } from '../lib/profileRules.ts';
@@ -29,8 +34,15 @@ import type { RouteDeps } from './deps.ts';
 const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
 const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
+/** D5 (B1-T6): 429 kèm Retry-After = số giây chờ thực tế (cùng giá trị dùng trong câu thông báo). */
+function setRetryAfter(res: Response, retryAfterSec: number) {
+  res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterSec))));
+}
+
 export function createAuthRouter({ store, sessions }: RouteDeps): Router {
   const router = express.Router();
+  // K5: tạo sẵn hash giả để lần đăng nhập đầu tiên với email chưa đăng ký không chậm hơn bình thường.
+  prepareDummyCredential().catch(() => undefined);
 
   // Capabilities endpoint (honest service status for email & DB)
   router.get('/api/auth/capabilities', (_req, res) => {
@@ -75,6 +87,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
         15 * 60 * 1000
       );
       if (!rate.allowed) {
+        setRetryAfter(res, rate.retryAfterSec);
         res.status(429).json({
           error: `Bạn đã gửi quá nhiều yêu cầu đăng ký. Vui lòng thử lại sau ${Math.ceil(rate.retryAfterSec / 60)} phút.`,
         });
@@ -208,6 +221,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
         15 * 60 * 1000
       );
       if (!rate.allowed) {
+        setRetryAfter(res, rate.retryAfterSec);
         res.status(429).json({
           error: `Tài khoản tạm thời bị giới hạn do nhập sai quá nhiều lần. Vui lòng thử lại sau ${Math.ceil(rate.retryAfterSec / 60)} phút.`,
         });
@@ -215,10 +229,11 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
       }
 
       const user = await store.findUserByEmail(email);
-      if (
-        !user ||
-        !(await verifyPassword(password, user.passwordSalt, user.passwordHash))
-      ) {
+      // K5: email chưa đăng ký vẫn chạy scrypt với hash giả ⇒ thời gian xử lý tương đương sai mật khẩu.
+      const passwordOk = user
+        ? await verifyPassword(password, user.passwordSalt, user.passwordHash)
+        : await verifyAgainstDummyCredential(password);
+      if (!user || !passwordOk) {
         res.status(401).json({
           error:
             'Email hoặc mật khẩu tài khoản UNION HUST chưa chính xác. Vui lòng kiểm tra lại.',
@@ -237,10 +252,8 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
   // Logout (invalidates DB session + clears cookie)
   router.post('/api/auth/logout', verifyMutationCsrf, async (req, res, next) => {
     try {
-      const auth = await sessions.getAuthenticatedSession(req);
-      if (auth) {
-        await store.deleteSession(auth.tokenHash);
-      }
+      // Hủy phiên của mọi giá trị union_session gửi lên (kể cả cookie kiểu cũ trước B1-T6).
+      await sessions.revokeRequestSessions(req);
       clearSessionCookie(res);
       res.json({ ok: true });
     } catch (err) {
@@ -289,6 +302,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           15 * 60 * 1000
         );
         if (!rate.allowed) {
+          setRetryAfter(res, rate.retryAfterSec);
           res.status(429).json({
             error: `Bạn đã nhập sai mật khẩu hiện tại quá nhiều lần. Vui lòng thử lại sau ${Math.ceil(rate.retryAfterSec / 60)} phút.`,
           });
@@ -334,10 +348,31 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
         }
 
         const { salt, hash } = await hashPassword(newPassword);
-        await store.updateUserPassword(auth.user.id, salt, hash);
-        await store.clearRateLimit(rateKey);
-        // Revoke all other sessions on password change
-        await store.deleteUserSessions(auth.user.id, auth.tokenHash);
+        // K6: đổi mật khẩu + xóa bộ đếm + hủy mọi phiên khác trong MỘT transaction; kiểm tra lại
+        // phiên hiện tại và mật khẩu hiện tại bên trong transaction (yêu cầu đồng thời).
+        const outcome = await store.changePasswordAtomic({
+          userId: auth.user.id,
+          expectedPasswordHash: auth.user.passwordHash,
+          keepSessionTokenHash: auth.tokenHash,
+          passwordSalt: salt,
+          passwordHash: hash,
+          clearRateLimitKey: rateKey,
+        });
+        if (outcome === 'session_revoked') {
+          // Như khi gửi tuần tự sau lúc phiên bị hủy.
+          res.status(401).json({
+            error: 'Vui lòng đăng nhập để thay đổi mật khẩu.',
+          });
+          return;
+        }
+        if (outcome === 'current_password_changed') {
+          // Như khi gửi tuần tự sau lúc mật khẩu đã được đổi: mật khẩu hiện tại không còn đúng.
+          res.status(400).json({
+            error: 'Mật khẩu hiện tại chưa chính xác.',
+            field: 'currentPassword',
+          });
+          return;
+        }
 
         res.json({
           ok: true,
@@ -363,6 +398,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           15 * 60 * 1000
         );
         if (!rate.allowed) {
+          setRetryAfter(res, rate.retryAfterSec);
           res.status(429).json({
             error: `Bạn đã gửi quá nhiều yêu cầu đặt lại mật khẩu. Vui lòng thử lại sau ${Math.ceil(rate.retryAfterSec / 60)} phút.`,
           });
@@ -453,10 +489,14 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           return;
         }
 
-        const consumed = await store.consumeAuthToken(
-          'password_reset',
-          hashToken(token)
-        );
+        // K6: băm mật khẩu mới TRƯỚC (không giữ khóa database trong lúc chạy scrypt), rồi trong MỘT
+        // transaction: kiểm tra lại token, đánh dấu đã dùng, đổi mật khẩu, hủy mọi phiên.
+        const { salt, hash } = await hashPassword(newPassword);
+        const consumed = await store.resetPasswordWithToken({
+          tokenHash: hashToken(token),
+          passwordSalt: salt,
+          passwordHash: hash,
+        });
         if (!consumed) {
           res.status(400).json({
             error:
@@ -464,10 +504,6 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           });
           return;
         }
-
-        const { salt, hash } = await hashPassword(newPassword);
-        await store.updateUserPassword(consumed.userId, salt, hash);
-        await store.deleteUserSessions(consumed.userId);
 
         res.json({
           ok: true,
@@ -495,11 +531,9 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           return;
         }
 
-        const consumed = await store.consumeAuthToken(
-          'email_verification',
-          hashToken(token)
-        );
-        if (!consumed) {
+        // K6: dùng token + đánh dấu đã xác minh trong MỘT transaction.
+        const verified = await store.verifyEmailWithToken(hashToken(token));
+        if (!verified) {
           res.status(400).json({
             error:
               'Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng.',
@@ -507,10 +541,9 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           return;
         }
 
-        const updated = await store.markEmailVerified(consumed.userId);
         res.json({
           ok: true,
-          user: updated ? toPublicAccount(updated) : null,
+          user: verified.user ? toPublicAccount(verified.user) : null,
         });
       } catch (err) {
         next(err);
@@ -553,6 +586,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           15 * 60 * 1000
         );
         if (!rate.allowed) {
+          setRetryAfter(res, rate.retryAfterSec);
           res.status(429).json({
             error: `Bạn đã gửi lại email xác minh quá nhiều lần. Vui lòng thử lại sau ${Math.ceil(rate.retryAfterSec / 60)} phút.`,
           });

@@ -1,7 +1,9 @@
 /**
  * Lắp ráp ứng dụng Express của UNION HUST (dùng chung cho server.ts cục bộ và api/index.ts trên Vercel).
  *
- * Cấu trúc (B1-T5):
+ * Cấu trúc (B1-T5, bổ sung B1-T6):
+ *   lib/request.ts             – nguồn IP client tin cậy (K4): 'socket' (mặc định) | 'vercel' (api/index.ts)
+ *   middleware/securityHeaders – helmet cho /api (B1-T6)
  *   middleware/requestLog.ts   – request ID (header X-Request-Id) + một dòng log mỗi request /api
  *   express.json (700kb)
  *   routes/auth.ts             – /api/auth/*
@@ -15,9 +17,11 @@
  */
 import express, { type Express } from 'express';
 import { type AccountStore, createAccountStore } from './db.ts';
+import { type ClientIpSource, configureClientIpSource } from './lib/request.ts';
 import { createSessionManager } from './lib/session.ts';
 import { apiNotFound, createErrorHandler } from './middleware/errorHandler.ts';
 import { type ApiLogger, consoleLogger, createRequestLogger } from './middleware/requestLog.ts';
+import { createApiSecurityHeaders } from './middleware/securityHeaders.ts';
 import { createAccountRouter } from './routes/account.ts';
 import { createAuthRouter } from './routes/auth.ts';
 import { createChallengeRouter } from './routes/challenge.ts';
@@ -33,6 +37,7 @@ export {
 } from './lib/credentials.ts';
 export { SESSION_COOKIE_NAME } from './lib/session.ts';
 export type { ApiLogger } from './middleware/requestLog.ts';
+export type { ClientIpSource } from './lib/request.ts';
 
 export interface CreateAppOptions {
   store?: AccountStore;
@@ -40,6 +45,13 @@ export interface CreateAppOptions {
   logger?: ApiLogger;
   /** Giới hạn thời gian của GET /api/health (mặc định 3000ms). */
   healthTimeoutMs?: number;
+  /**
+   * K4 (B1-T6): nguồn IP client. Mặc định 'socket' (local / tự host: KHÔNG tin header nào).
+   * CHỈ api/index.ts (chạy sau proxy của Vercel) truyền 'vercel'. Xem server/lib/request.ts.
+   */
+  clientIpSource?: ClientIpSource;
+  /** Gửi Strict-Transport-Security (production / Vercel). Mặc định tắt. */
+  hsts?: boolean;
 }
 
 export async function createApp(
@@ -51,7 +63,9 @@ export async function createApp(
   const sessions = createSessionManager(store);
 
   const app = express();
-  app.set('trust proxy', 1);
+  configureClientIpSource(app, options?.clientIpSource ?? 'socket');
+  app.disable('x-powered-by');
+  app.use('/api', createApiSecurityHeaders({ hsts: options?.hsts ?? false }));
   app.use(createRequestLogger(log));
   app.use(express.json({ limit: '700kb' }));
 
