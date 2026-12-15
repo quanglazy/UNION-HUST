@@ -230,7 +230,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     );
   });
 
-  test('database trống: up tạo đủ 4 bảng auth + 5 bảng xã hội + 8 bảng tương tác, ghi nhận đủ migration, schema khớp', async () => {
+  test('database trống: up tạo đủ 4 bảng auth + 5 bảng xã hội + 8 bảng tương tác + 6 bảng Bảng tin/ảnh, ghi nhận đủ migration, schema khớp', async () => {
     await resetTestDatabase();
     const ran = await migrateUp();
     assert.deepEqual(ran, MIGRATIONS);
@@ -244,14 +244,20 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
       'conversation_icebreakers',
       'conversation_prefs',
       'direct_messages',
+      'feed_comments',
+      'feed_interests',
+      'feed_posts',
       'friend_requests',
       'friendships',
+      'hidden_suggestions',
       'icebreaker_cards',
       'notifications',
       'pgmigrations',
       'safety_reports',
       'sessions',
       'user_blocks',
+      'user_media_prefs',
+      'user_photos',
       'user_presence',
       'users',
     ]);
@@ -290,7 +296,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
       'SELECT name, count(*) FROM pgmigrations GROUP BY name HAVING count(*) > 1'
     );
     assert.equal(dup.rowCount, 0);
-    assert.equal((await publicTables()).length, 18);
+    assert.equal((await publicTables()).length, 24);
     assert.deepEqual(await snapshotData(), before);
     assert.equal(before.users.length, 2);
   });
@@ -419,6 +425,12 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     await seedSampleData(store);
     await store.close();
     const before = await snapshotData();
+
+    // B3.2: lùi migration Bảng tin / ảnh: chỉ mất 6 bảng mới, dữ liệu còn nguyên.
+    assert.deepEqual(await migrateDown(), [MIGRATIONS[4]]);
+    assert.deepEqual(await appliedMigrations(), [MIGRATIONS[0], MIGRATIONS[1], MIGRATIONS[2], MIGRATIONS[3]]);
+    assert.equal((await publicTables()).length, 18);
+    assert.deepEqual(await snapshotData(), before);
 
     // B3.1: lùi migration tương tác: chỉ mất 8 bảng tương tác, bảng auth + xã hội và dữ liệu còn nguyên.
     assert.deepEqual(await migrateDown(), [MIGRATIONS[3]]);

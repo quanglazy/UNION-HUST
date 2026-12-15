@@ -41,7 +41,7 @@ test('mergeServerPresence giữ id không được Backend trả về và giữ 
 });
 
 test('mergeServerNotifications: Backend sở hữu loại kết bạn, giữ thông báo cục bộ loại khác, sắp mới → cũ', () => {
-  const local = [notif('l1', 'friend_request_received', 10), notif('l2', 'feed_comment', 20)];
+  const local = [notif('l1', 'friend_request_received', 10), notif('l2', 'local_only_type' as AppNotificationItem['type'], 20)];
   const server = [notif('s1', 'friend_request_received', 30), notif('s2', 'friend_request_accepted', 5)];
   const merged = mergeServerNotifications(local, server);
   assert.deepEqual(merged.map((n) => n.id), ['s1', 'l2', 's2']);
@@ -80,5 +80,7 @@ test('B3.1 – mergeServerPresence(trust): Backend quyết định "đang thử 
   for (const type of ['challenge_invite_received', 'challenge_invite_result', 'icebreaker_received', 'icebreaker_replied', 'challenge_mutual_connected', 'challenge_decision_closed', 'direct_message_received']) {
     assert.ok(SERVER_NOTIFICATION_TYPES.has(type), type);
   }
-  assert.equal(SERVER_NOTIFICATION_TYPES.has('feed_comment'), false, 'Bảng tin chưa có Backend (B3.2)');
+  for (const type of ['feed_comment', 'feed_interest']) {
+    assert.ok(SERVER_NOTIFICATION_TYPES.has(type), type + ' do Backend sở hữu (B3.2)');
+  }
 });

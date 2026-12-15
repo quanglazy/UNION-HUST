@@ -96,6 +96,32 @@ import {
   updateServerProfile,
 } from './utils/authApi';
 import {
+  addFeedCommentApi,
+  createFeedPostApi,
+  deleteFeedCommentApi,
+  deleteFeedPostApi,
+  editFeedPostApi,
+  fetchFeedSync,
+  hideSuggestionApi,
+  toggleFeedInterestApi,
+  type FeedSnapshot,
+} from './utils/feedApi';
+import {
+  compressImageForUpload,
+  deleteGalleryPhotoApi,
+  fetchMyMedia,
+  fetchPhotoBlob,
+  reorderGalleryApi,
+  serverPhotoToItem,
+  setShowGalleryPublicApi,
+  uploadAvatarApi,
+  uploadGalleryPhotoApi,
+} from './utils/mediaApi';
+import {
+  planLocalGalleryMigration,
+  runLocalGalleryMigration,
+} from './utils/mediaMigration';
+import {
   fetchDiscover,
   fetchSocialSync,
   heartbeatApi,
@@ -284,6 +310,7 @@ import {
   getDemoMediaOwnerKey,
   getPhotoRecordById,
   getRealMediaOwnerKey,
+  isIndexedDbAvailable,
   loadMediaByOwner,
   resizeBlobToServerAvatarDataUrl,
   saveOwnerAvatarBlob,
@@ -584,12 +611,81 @@ export default function App() {
     void refreshOwnerMediaFromDb(getDemoMediaOwnerKey('demo-b'));
   }, [refreshOwnerMediaFromDb]);
 
-  // Hydrate real user's local secondary gallery & gallery visibility preference on login/session restore
+  // B3.2: thư viện ảnh của tài khoản thật lưu ở Backend (PostgreSQL). Khi đăng nhập / khôi phục phiên:
+  //   1) tải thư viện từ server; 2) chuyển ảnh cũ trong IndexedDB của CHÍNH tài khoản này lên server
+  //   (không xóa bản cục bộ; chạy lại không nhân đôi); 3) lỗi mạng ⇒ tạm hiển thị bản cục bộ, không mất ảnh.
+  const applyServerMedia = useCallback(
+    (ownerKey: string, forAccountId: string, media: Awaited<ReturnType<typeof fetchMyMedia>>) => {
+      if (accountIdRef.current !== forAccountId) return;
+      revokeUrlsForOwner(ownerKey);
+      setMediaByOwner((prev) => ({
+        ...prev,
+        [ownerKey]: { avatarUrl: null, gallery: media.gallery.map(serverPhotoToItem) },
+      }));
+      setRealShowGalleryPublic(media.showGalleryPublic);
+    },
+    [revokeUrlsForOwner]
+  );
+
   useEffect(() => {
     if (!authUser) return;
-    setRealShowGalleryPublic(readRealGalleryPublicPref(authUser.id));
-    void refreshOwnerMediaFromDb(getRealMediaOwnerKey(authUser.id));
-  }, [authUser?.id, refreshOwnerMediaFromDb]);
+    const accountId = authUser.id;
+    const ownerKey = getRealMediaOwnerKey(accountId);
+    let cancelled = false;
+    void (async () => {
+      try {
+        let media = await fetchMyMedia();
+        if (cancelled) return;
+        applyServerMedia(ownerKey, accountId, media);
+        if (!isIndexedDbAvailable()) return;
+        const local = await loadMediaByOwner(ownerKey);
+        const prefKey = getRealGalleryPublicPrefKey(accountId);
+        const plan = planLocalGalleryMigration(
+          local.galleryRecords,
+          ownerKey,
+          new Set(media.gallery.map((p) => p.clientKey).filter((k): k is string => Boolean(k)))
+        );
+        const result = await runLocalGalleryMigration(
+          plan,
+          async ({ record, clientKey }) => {
+            const compressed = await compressImageForUpload(record.blob, 'gallery');
+            await uploadGalleryPhotoApi(compressed, record.fileName, clientKey);
+          },
+          () => !cancelled && accountIdRef.current === accountId
+        );
+        // Cài đặt hiện thư viện công khai cũ (localStorage) chỉ chuyển một lần, và chỉ khi người dùng từng TẮT.
+        const migratedFlag = `union_media_pref_migrated:${accountId}`;
+        let storage: Storage | null = null;
+        try {
+          storage = window.localStorage;
+        } catch {
+          storage = null;
+        }
+        let prefChanged = false;
+        if (storage && storage.getItem(migratedFlag) !== '1') {
+          if (storage.getItem(prefKey) === 'false' && media.showGalleryPublic) {
+            await setShowGalleryPublicApi(false);
+            prefChanged = true;
+          }
+          storage.setItem(migratedFlag, '1');
+        }
+        if (cancelled) return;
+        if (result.uploaded > 0 || prefChanged) {
+          media = await fetchMyMedia();
+          if (!cancelled) applyServerMedia(ownerKey, accountId, media);
+        }
+      } catch {
+        // Máy chủ chưa sẵn sàng: giữ ảnh cục bộ để người dùng vẫn thấy ảnh của mình.
+        if (!cancelled) {
+          setRealShowGalleryPublic(readRealGalleryPublicPref(accountId));
+          void refreshOwnerMediaFromDb(ownerKey);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser?.id, applyServerMedia, refreshOwnerMediaFromDb]);
 
   const [standardFeedPosts, setStandardFeedPosts] = useState<FeedPost[]>(() =>
     createInitialStandardFeedPosts()
@@ -1630,6 +1726,86 @@ export default function App() {
     },
     [applySocialSnapshot, showToast]
   );
+
+  // ---------- B3.2: Bảng tin + Ẩn gợi ý của tài khoản thật do Backend lưu (PostgreSQL) ----------
+  // Đang có thao tác ghi chờ phản hồi ⇒ bỏ qua kết quả đồng bộ (tránh ghi đè cập nhật tức thì của giao diện).
+  const feedPendingWritesRef = useRef(0);
+  const applyFeedSnapshot = useCallback(
+    (snapshot: FeedSnapshot, forAccountId: string) => {
+      if (accountIdRef.current !== forAccountId) return;
+      if (feedPendingWritesRef.current > 0) return;
+      setStandardFeedPosts(snapshot.posts);
+      setHiddenSuggestionIds(snapshot.hiddenSuggestionIds);
+    },
+    []
+  );
+
+  const refreshFeedFromServer = useCallback(() => {
+    const accountId = accountIdRef.current;
+    if (!accountId) return;
+    fetchFeedSync()
+      .then((snap) => applyFeedSnapshot(snap, accountId))
+      .catch(() => undefined);
+  }, [applyFeedSnapshot]);
+
+  /** Thao tác ghi Bảng tin / Ẩn gợi ý đã cập nhật giao diện ngay: lỗi ⇒ báo (thông điệp của Backend) và đồng bộ lại. */
+  const fireFeedWrite = useCallback(
+    (work: () => Promise<unknown>) => {
+      const accountId = accountIdRef.current;
+      if (!accountId) return;
+      feedPendingWritesRef.current += 1;
+      work()
+        .catch((err) => {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : 'Không thể đồng bộ với máy chủ. Vui lòng thử lại.',
+            'error'
+          );
+        })
+        .finally(() => {
+          feedPendingWritesRef.current = Math.max(0, feedPendingWritesRef.current - 1);
+          if (feedPendingWritesRef.current === 0) {
+            fetchFeedSync()
+              .then((snap) => applyFeedSnapshot(snap, accountId))
+              .catch(() => undefined);
+          }
+        });
+    },
+    [applyFeedSnapshot, showToast]
+  );
+
+  // Tải khi đăng nhập / F5, rồi đồng bộ định kỳ (nhanh hơn khi đang xem Bảng tin). Dừng khi đăng xuất / đổi tài khoản.
+  const onFeedScreen = currentScreen === 'screen03';
+  useEffect(() => {
+    if (!authUser?.id || !authUser.profileCompleted) return;
+    const accountId = authUser.id;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const snap = await fetchFeedSync();
+        if (!cancelled) applyFeedSnapshot(snap, accountId);
+      } catch {
+        // Mất mạng / máy chủ tạm lỗi: giữ dữ liệu đang hiển thị, thử lại ở lượt sau.
+      }
+    };
+    void load();
+    const timer = window.setInterval(
+      () => {
+        if (document.visibilityState === 'visible') void load();
+      },
+      onFeedScreen ? 8000 : 20000
+    );
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authUser?.id, authUser?.profileCompleted, applyFeedSnapshot, onFeedScreen]);
 
   // ---------- B3.1: Thử thách 3 phút + Tin nhắn của tài khoản thật do Backend quyết định ----------
   const applyInteractionSnapshot = useCallback(
@@ -3803,7 +3979,9 @@ export default function App() {
       // Real account: persist via existing server API (/api/profile)
       let avatarToSave = updated.avatar;
       if (uploadedAvatarFile) {
-        avatarToSave = await resizeBlobToServerAvatarDataUrl(uploadedAvatarFile);
+        // B3.2: ảnh đại diện lưu ở Backend (bytea) qua API ảnh riêng, hồ sơ chỉ giữ địa chỉ ảnh.
+        const compressed = await compressImageForUpload(uploadedAvatarFile, 'avatar');
+        avatarToSave = (await uploadAvatarApi(compressed, uploadedAvatarFile.name)).url;
       }
 
       const updatedUser = await updateServerProfile({
@@ -3865,11 +4043,14 @@ export default function App() {
         return;
       }
 
-      // Real account: resize to compact JPEG data URL and save via existing /api/profile API
-      const avatarDataUrl = await resizeBlobToServerAvatarDataUrl(file);
+      // Real account: nén ảnh, tải lên API ảnh riêng (B3.2) rồi lưu địa chỉ ảnh vào hồ sơ qua /api/profile
+      const avatarPhoto = await uploadAvatarApi(
+        await compressImageForUpload(file, 'avatar'),
+        file.name
+      );
       const updatedUser = await updateServerProfile({
         fullName: myProfile.name,
-        avatar: avatarDataUrl,
+        avatar: avatarPhoto.url,
         cohort: myProfile.year,
         faculty: myProfile.faculty,
         courses: myProfile.courses || [],
@@ -3910,6 +4091,27 @@ export default function App() {
       }));
 
       try {
+        if (!isDemoMode && authUser) {
+          // B3.2: nén rồi tải từng ảnh lên Backend (mỗi yêu cầu một ảnh, dưới giới hạn payload của Vercel).
+          const accountId = authUser.id;
+          let added = 0;
+          try {
+            for (const item of toStore) {
+              const compressed = await compressImageForUpload(item.blob, 'gallery');
+              await uploadGalleryPhotoApi(compressed, item.fileName);
+              added += 1;
+            }
+          } finally {
+            if (added > 0) {
+              applyServerMedia(activeMediaOwnerKey, accountId, await fetchMyMedia());
+            }
+          }
+          showToast(
+            `Đã thêm ${added} ảnh vào thư viện của ${activeViewerProfile.name}.`,
+            'success'
+          );
+          return;
+        }
         await addGalleryPhotoBlobs(activeMediaOwnerKey, toStore, currentCount);
         await refreshOwnerMediaFromDb(activeMediaOwnerKey);
         showToast(
@@ -3929,6 +4131,9 @@ export default function App() {
       activeMediaOwnerKey,
       activeViewerGalleryPhotos.length,
       activeViewerProfile.name,
+      applyServerMedia,
+      authUser,
+      isDemoMode,
       refreshOwnerMediaFromDb,
       showToast,
     ]
@@ -3944,8 +4149,16 @@ export default function App() {
       );
       if (reordered === activeViewerGalleryPhotos) return;
       try {
-        await updateGalleryPhotoOrder(reordered.map((item) => item.id));
-        await refreshOwnerMediaFromDb(activeMediaOwnerKey);
+        if (!isDemoMode && authUser) {
+          applyServerMedia(
+            activeMediaOwnerKey,
+            authUser.id,
+            await reorderGalleryApi(reordered.map((item) => item.id))
+          );
+        } else {
+          await updateGalleryPhotoOrder(reordered.map((item) => item.id));
+          await refreshOwnerMediaFromDb(activeMediaOwnerKey);
+        }
         showToast('Đã cập nhật thứ tự ảnh trong thư viện.', 'neutral');
       } catch (err) {
         setMediaStorageError(
@@ -3958,6 +4171,9 @@ export default function App() {
     [
       activeMediaOwnerKey,
       activeViewerGalleryPhotos,
+      applyServerMedia,
+      authUser,
+      isDemoMode,
       refreshOwnerMediaFromDb,
       showToast,
     ]
@@ -3967,6 +4183,31 @@ export default function App() {
     async (photoId: string) => {
       setMediaStorageError(null);
       try {
+        if (!isDemoMode) {
+          // B3.2: ảnh phụ nằm ở Backend – tải về, nén theo cỡ ảnh đại diện, tải lên rồi lưu vào hồ sơ.
+          const photo = activeViewerGalleryPhotos.find((item) => item.id === photoId);
+          if (!photo) {
+            setMediaStorageError('Không tìm thấy ảnh trong thư viện. Vui lòng thử tải lại trang.');
+            return;
+          }
+          const avatarPhoto = await uploadAvatarApi(
+            await compressImageForUpload(await fetchPhotoBlob(photo.url), 'avatar'),
+            photo.fileName
+          );
+          const updatedUser = await updateServerProfile({
+            fullName: myProfile.name,
+            avatar: avatarPhoto.url,
+            cohort: myProfile.year,
+            faculty: myProfile.faculty,
+            courses: myProfile.courses || [],
+            interests: myProfile.interests,
+            bio: myProfile.bio,
+            purposes: myProfile.purposes,
+          });
+          if (!applyServerUserUpdate(updatedUser)) return;
+          showToast('Đã đặt ảnh phụ làm ảnh đại diện chính của bạn.', 'success');
+          return;
+        }
         const record = await getPhotoRecordById(photoId);
         if (!record) {
           setMediaStorageError(
@@ -4027,6 +4268,7 @@ export default function App() {
     },
     [
       activePersona,
+      activeViewerGalleryPhotos,
       activeViewerProfile.name,
       applyServerUserUpdate,
       buildDemoProfileOverrideFrom,
@@ -4041,12 +4283,20 @@ export default function App() {
     async (photoId: string) => {
       setMediaStorageError(null);
       try {
-        await deletePhotoRecordById(photoId);
-        const remainingIds = activeViewerGalleryPhotos
-          .filter((item) => item.id !== photoId)
-          .map((item) => item.id);
-        await updateGalleryPhotoOrder(remainingIds);
-        await refreshOwnerMediaFromDb(activeMediaOwnerKey);
+        if (!isDemoMode && authUser) {
+          applyServerMedia(
+            activeMediaOwnerKey,
+            authUser.id,
+            await deleteGalleryPhotoApi(photoId)
+          );
+        } else {
+          await deletePhotoRecordById(photoId);
+          const remainingIds = activeViewerGalleryPhotos
+            .filter((item) => item.id !== photoId)
+            .map((item) => item.id);
+          await updateGalleryPhotoOrder(remainingIds);
+          await refreshOwnerMediaFromDb(activeMediaOwnerKey);
+        }
         showToast('Đã xóa ảnh khỏi thư viện cá nhân.', 'neutral');
       } catch (err) {
         setMediaStorageError(
@@ -4057,6 +4307,9 @@ export default function App() {
     [
       activeMediaOwnerKey,
       activeViewerGalleryPhotos,
+      applyServerMedia,
+      authUser,
+      isDemoMode,
       refreshOwnerMediaFromDb,
       showToast,
     ]
@@ -4086,7 +4339,16 @@ export default function App() {
         return;
       }
 
+      const previous = realShowGalleryPublic;
       setRealShowGalleryPublic(next);
+      // B3.2: cài đặt lưu ở Backend (quyết định ai xem được ảnh phụ); lỗi ⇒ trả về giá trị cũ và báo.
+      void setShowGalleryPublicApi(next).catch((err) => {
+        setRealShowGalleryPublic(previous);
+        showToast(
+          err instanceof Error ? err.message : 'Không thể lưu cài đặt thư viện ảnh.',
+          'error'
+        );
+      });
       if (authUser && typeof window !== 'undefined') {
         try {
           window.localStorage.setItem(
@@ -4108,6 +4370,7 @@ export default function App() {
       activePersona,
       activeViewerProfile.name,
       authUser,
+      realShowGalleryPublic,
       buildDemoProfileOverrideFrom,
       isDemoMode,
       showToast,
@@ -4276,6 +4539,7 @@ export default function App() {
       return { ok: false, error: result.error };
     }
     updateActiveFeedPosts(() => result.posts);
+    if (!isDemoMode) fireFeedWrite(() => createFeedPostApi(content, tag));
     showToast('Đã đăng bài viết mới lên Bảng tin HUST.', 'success');
     return { ok: true };
   };
@@ -4293,6 +4557,7 @@ export default function App() {
       return { ok: false, error: result.error };
     }
     updateActiveFeedPosts(() => result.posts);
+    if (!isDemoMode) fireFeedWrite(() => editFeedPostApi(postId, content, tag));
     showToast('Đã lưu chỉnh sửa bài viết của bạn.', 'success');
     return { ok: true };
   };
@@ -4304,6 +4569,7 @@ export default function App() {
       return;
     }
     updateActiveFeedPosts(() => result.posts);
+    if (!isDemoMode) fireFeedWrite(() => deleteFeedPostApi(postId));
     if (focusedFeedPostId === postId) {
       setFocusedFeedPostId(null);
     }
@@ -4319,6 +4585,11 @@ export default function App() {
     );
     if (!result.ok || !result.post) return;
     updateActiveFeedPosts(() => result.posts);
+    if (!isDemoMode) {
+      // Tài khoản thật: Backend tạo thông báo cho tác giả (không phát thông báo cục bộ).
+      fireFeedWrite(() => toggleFeedInterestApi(postId));
+      return;
+    }
     if (result.isNowInterested && result.post.authorId !== activeViewerId) {
       emitAppNotification(
         {
@@ -4364,6 +4635,11 @@ export default function App() {
       return { ok: false, error: result.error };
     }
     updateActiveFeedPosts(() => result.posts);
+    if (!isDemoMode) {
+      // Tài khoản thật: Backend tạo thông báo cho tác giả (không phát thông báo cục bộ).
+      fireFeedWrite(() => addFeedCommentApi(postId, result.comment!.text));
+      return { ok: true };
+    }
     if (result.post.authorId !== activeViewerId) {
       emitAppNotification(
         {
@@ -4399,6 +4675,7 @@ export default function App() {
       return;
     }
     updateActiveFeedPosts(() => result.posts);
+    if (!isDemoMode) fireFeedWrite(() => deleteFeedCommentApi(postId, commentId));
     showToast('Đã xóa bình luận của bạn.', 'neutral');
   };
 
@@ -4584,6 +4861,7 @@ export default function App() {
       setDemoHiddenIds(nextHidden);
     } else {
       setHiddenSuggestionIds(nextHidden);
+      fireFeedWrite(() => hideSuggestionApi(profileId));
     }
     const nextList = filterDiscoverProfiles(
       activeDiscoverPool,

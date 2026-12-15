@@ -12,7 +12,8 @@ Website kết nối bạn bè sinh viên Đại học Bách khoa Hà Nội (HUST
   - Chống ghi nhầm tài khoản khi mở nhiều tab.
 - **Định danh**: tài khoản thật dùng `authUser.id` (id do Backend cấp); state được tách riêng theo từng tài khoản.
 - **Đã nối Backend (B2):** Khám phá và hồ sơ người dùng thật, Kết bạn, Chặn, Thông báo kết bạn, Online/Offline (PostgreSQL). Sau khi cập nhật mã, chạy `bun run db:migrate` để có các bảng xã hội.
-- **Còn là state cục bộ trên trình duyệt:** Thử thách 3 phút, Tin nhắn, Bảng tin (sẽ nối ở **B3**).
+- **Đã nối Backend (B3.1, B3.2):** Thử thách 3 phút, Tin nhắn, Bảng tin (đăng / sửa / xóa / bình luận / quan tâm + thông báo), ảnh đại diện và thư viện ảnh (PostgreSQL `bytea`), Ẩn gợi ý. Sau khi cập nhật mã, chạy `bun run db:migrate`.
+- **Còn là state cục bộ trên trình duyệt:** chỉ dữ liệu Demo A ↔ B (development).
 - **Demo A ↔ B** (mô phỏng hai tài khoản trên một trình duyệt):
   - chỉ có trong môi trường phát triển (`bun run dev`);
   - bản build production ẩn và vô hiệu hóa Demo (mã nguồn và dữ liệu Demo được giữ nguyên).
@@ -75,7 +76,8 @@ Dữ liệu Demo chỉ nằm trong `localStorage` và IndexedDB của trình duy
 |---|---|---|
 | B1 | Nền tảng Backend | ✅ Hoàn thành (tag `b1-complete`) |
 | B2 | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ Hoàn thành (`b2-complete`, chờ nghiệm thu) |
-| B3 | Thử thách 3 phút, Tin nhắn, Bảng tin, lưu trữ hình ảnh thật | Chưa bắt đầu |
+| B3.1 | Thử thách 3 phút, Tin nhắn | ✅ Hoàn thành (`b3.1-complete`) |
+| B3.2 | Bảng tin, lưu trữ hình ảnh thật, Ẩn gợi ý | ✅ Hoàn thành (`b3.2-complete`, chờ nghiệm thu) |
 | B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
 
 ## Tài liệu (`docs/`)

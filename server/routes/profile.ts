@@ -15,9 +15,13 @@ import {
 } from '../lib/profileRules.ts';
 import { toPublicAccount } from '../lib/publicAccount.ts';
 import { verifyMutationCsrf } from '../middleware/csrf.ts';
+import type { MediaStore } from '../media/mediaStore.ts';
 import type { RouteDeps } from './deps.ts';
 
-export function createProfileRouter({ store, sessions }: RouteDeps): Router {
+/** B3.2: ảnh đại diện đã lưu ở bảng user_photos (địa chỉ /api/photos/:id). */
+const PHOTO_AVATAR_REGEX = /^\/api\/photos\/([A-Za-z0-9-]{1,100})$/;
+
+export function createProfileRouter({ store, sessions }: RouteDeps, media: MediaStore | null = null): Router {
   const router = express.Router();
 
   // Protected: Complete onboarding profile (requires all mandatory fields + at least 3 interests)
@@ -179,10 +183,17 @@ export function createProfileRouter({ store, sessions }: RouteDeps): Router {
         req.body?.purposes !== undefined
           ? sanitizePurposes(req.body.purposes)
           : user.profile.purposes;
-      const avatar =
+      let avatar =
         req.body?.avatar !== undefined
           ? validateAvatar(req.body.avatar)
           : user.profile.avatar || DEFAULT_AVATAR;
+      // B3.2: giữ nguyên ảnh đang dùng, hoặc chọn ảnh đại diện vừa tải lên (phải thuộc chính tài khoản này).
+      if (!avatar && typeof req.body?.avatar === 'string') {
+        const m = PHOTO_AVATAR_REGEX.exec(req.body.avatar.trim());
+        if (m && (req.body.avatar.trim() === user.profile.avatar || (media && (await media.ownsAvatarPhoto(user.id, m[1]))))) {
+          avatar = req.body.avatar.trim();
+        }
+      }
 
       if (fullName.length < 2 || fullName.length > 80) {
         res.status(400).json({ error: 'Họ và tên cần từ 2 đến 80 ký tự.' });

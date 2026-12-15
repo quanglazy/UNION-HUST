@@ -9,6 +9,7 @@ import type {
   StudentProfile,
   UserPresenceRecord,
 } from '../types/union';
+import { type ServerPhoto, serverPhotoToItem } from './mediaApi';
 import type { PresencePreset } from './presenceInviteLogic';
 import { createUserPresence } from './presenceInviteLogic';
 
@@ -27,6 +28,8 @@ export interface ServerProfile {
   interests: string[];
   purposes: string[];
   matchReason: string;
+  /** B3.2: thư viện ảnh công khai (chỉ có khi chủ hồ sơ cho phép xem). */
+  galleryPhotos?: ServerPhoto[];
 }
 
 export type ServerPresence = { status: ServerPresenceStatus; updatedAt: number; inChallenge?: boolean };
@@ -47,7 +50,7 @@ export interface SocialSnapshot {
   profileIds: string[];
 }
 
-/** Loại thông báo do Backend sở hữu (B2: kết bạn; B3.1: thử thách, thẻ mở lời, tin nhắn). Bảng tin vẫn là state cục bộ tới B3.2. */
+/** Loại thông báo do Backend sở hữu (B2: kết bạn; B3.1: thử thách, thẻ mở lời, tin nhắn; B3.2: Bảng tin). */
 export const SERVER_NOTIFICATION_TYPES: ReadonlySet<string> = new Set([
   'friend_request_received',
   'friend_request_accepted',
@@ -58,6 +61,8 @@ export const SERVER_NOTIFICATION_TYPES: ReadonlySet<string> = new Set([
   'challenge_mutual_connected',
   'challenge_decision_closed',
   'direct_message_received',
+  'feed_interest',
+  'feed_comment',
 ]);
 
 export function friendshipStateFromSnapshot(snapshot: SocialSnapshot): FriendshipStoreState {
@@ -84,6 +89,12 @@ export function serverProfileToStudentProfile(p: ServerProfile): StudentProfile 
     purposes: p.purposes,
     matchReason: p.matchReason,
     isSimulated: false,
+    ...(p.galleryPhotos && p.galleryPhotos.length > 0
+      ? {
+          galleryPhotos: p.galleryPhotos.map(serverPhotoToItem),
+          showGalleryOnPublicProfile: true,
+        }
+      : {}),
   };
 }
 

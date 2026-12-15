@@ -10,6 +10,7 @@
  *   routes/account.ts          – /api/account/*
  *   routes/profile.ts          – /api/profile/*
  *   routes/challenge.ts        – /api/challenge/*
+ *   routes/feed.ts, routes/media.ts – Bảng tin, Ẩn gợi ý, ảnh (B3.2; chỉ khi store là PostgreSQL)
  *   routes/social.ts           – Khám phá, kết bạn, chặn, thông báo, presence (B2; chỉ khi store là PostgreSQL)
  *   routes/health.ts           – /api/health
  *   routes/devMail.ts          – /api/dev/mail: hộp thư giả lập cho developer (B1-T7), CHỈ khi allowDevOutbox
@@ -36,6 +37,10 @@ import { createSocialRouter } from './routes/social.ts';
 import { SocialStore } from './social/socialStore.ts';
 import { InteractionStore } from './interaction/interactionStore.ts';
 import { createInteractionRouter } from './routes/interaction.ts';
+import { FeedStore } from './feed/feedStore.ts';
+import { MediaStore } from './media/mediaStore.ts';
+import { createFeedRouter } from './routes/feed.ts';
+import { createMediaRouter } from './routes/media.ts';
 
 // Giữ các export cũ để mã và kiểm thử hiện có không phải đổi.
 export {
@@ -85,6 +90,8 @@ export async function createApp(
   const pool = getStorePool(store);
   const social = pool ? new SocialStore(pool) : null;
   const interactions = pool ? new InteractionStore(pool) : null;
+  const feed = pool ? new FeedStore(pool) : null;
+  const media = pool ? new MediaStore(pool) : null;
   const deps = { store, sessions, email, social };
 
   const app = express();
@@ -100,12 +107,14 @@ export async function createApp(
     createAuthRouter(deps, { forgotPasswordMinResponseMs: options?.forgotPasswordMinResponseMs })
   );
   app.use(createAccountRouter(deps));
-  app.use(createProfileRouter(deps));
+  app.use(createProfileRouter(deps, media));
   app.use(createChallengeRouter(deps));
   if (social) {
     app.use(createSocialRouter(deps, social, { onBlock: interactions ? (a, b) => interactions.onBlock(a, b) : undefined }));
   }
   if (interactions) app.use(createInteractionRouter(deps, interactions));
+  if (feed) app.use(createFeedRouter(deps, feed));
+  if (media) app.use(createMediaRouter(deps, media));
   if (allowDevOutbox) app.use(createDevMailRouter({ email }));
   app.use(createHealthRouter({ store, log, timeoutMs: options?.healthTimeoutMs }));
 

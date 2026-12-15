@@ -9,3 +9,6 @@ coverage/
 # Chỉ bỏ qua thư mục database SQLite cục bộ ở gốc dự án.
 # KHÔNG dùng "data/" vì mẫu đó khớp cả src/data/ (chứa mockData.ts).
 /data/
+# Tệp tạm của các lần kiểm thử trình duyệt ở thư mục gốc (chứa tài khoản / cookie phiên thử nghiệm) – không commit.
+/accounts*.json
+/[ab]-*.png

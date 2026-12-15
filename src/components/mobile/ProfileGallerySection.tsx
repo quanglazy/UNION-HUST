@@ -237,7 +237,7 @@ export const ProfileGallerySection: React.FC<ProfileGallerySectionProps> = ({
               </>
             ) : (
               <>
-                Thư viện ảnh phụ hiện được lưu cục bộ trên trình duyệt (IndexedDB) để trải nghiệm trước và <strong>chưa lưu lên máy chủ</strong>. Ảnh đại diện chính vẫn được đồng bộ với hồ sơ tài khoản.
+                Thư viện ảnh phụ được <strong>lưu trên máy chủ</strong> và xem được trên mọi thiết bị của bạn. Ảnh được nén trước khi tải lên; ảnh cũ lưu trên trình duyệt này được chuyển lên và vẫn được giữ nguyên trên máy.
               </>
             )}
           </span>

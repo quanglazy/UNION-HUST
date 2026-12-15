@@ -8,14 +8,18 @@ export class ApiError extends Error {
   status: number;
   field?: string;
   emailServiceConfigured?: boolean;
+  /** Mã lỗi nghiệp vụ do Backend trả (ví dụ GALLERY_FULL), nếu có. */
+  code?: string;
 
   constructor(
     message: string,
     status: number,
     field?: string,
-    emailServiceConfigured?: boolean
+    emailServiceConfigured?: boolean,
+    code?: string
   ) {
     super(message);
+    this.code = code;
     this.name = 'ApiError';
     this.status = status;
     this.field = field;
@@ -118,7 +122,8 @@ export async function apiRequest<T>(
       typeof data.emailServiceConfigured === 'boolean'
         ? data.emailServiceConfigured
         : undefined;
-    throw new ApiError(msg, response.status, field, emailServiceConfigured);
+    const code = typeof data.code === 'string' ? data.code : undefined;
+    throw new ApiError(msg, response.status, field, emailServiceConfigured, code);
   }
 
   return data as T;

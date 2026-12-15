@@ -11,6 +11,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { publicAvatarUrl } from '../lib/avatarUrl.ts';
+import { type PhotoItemDto, publicGalleries } from '../media/mediaStore.ts';
 
 /** Trùng HUST_UNIVERSITY_NAME của Frontend (src/data/mockData.ts). */
 const HUST_UNIVERSITY_NAME = 'Đại học Bách khoa Hà Nội (HUST)';
@@ -52,6 +54,8 @@ export interface PublicProfile {
   interests: string[];
   purposes: string[];
   matchReason: string;
+  /** B3.2: thư viện ảnh công khai (chỉ khi chủ hồ sơ bật hiển thị; ảnh lấy qua /api/photos/:id có kiểm tra quyền). */
+  galleryPhotos?: PhotoItemDto[];
 }
 
 export interface FriendRequestDto {
@@ -169,7 +173,7 @@ function toProfile(row: UserRow, viewer: { interests: string[]; faculty: string 
     university: HUST_UNIVERSITY_NAME,
     faculty: row.faculty,
     courses: parseList(row.courses_json),
-    avatar: row.avatar,
+    avatar: publicAvatarUrl(row.id, row.avatar),
     bio: row.bio,
     interests,
     purposes: parseList(row.purposes_json),
@@ -177,6 +181,11 @@ function toProfile(row: UserRow, viewer: { interests: string[]; faculty: string 
   };
   if (row.show_email_on_profile) profile.email = row.email;
   return profile;
+}
+
+function withGallery(profile: PublicProfile, galleries: Map<string, PhotoItemDto[]>): PublicProfile {
+  const photos = galleries.get(profile.id);
+  return photos && photos.length > 0 ? { ...profile, galleryPhotos: photos } : profile;
 }
 
 function effectivePresence(
@@ -243,9 +252,10 @@ export class SocialStore {
     ]);
     const now = Date.now();
     const presence = await this.presenceFor(list.rows.map((r) => r.id), now);
+    const galleries = await publicGalleries(this.pool, viewerId, list.rows.map((r) => r.id));
     return {
       profiles: list.rows.map((r) => ({
-        ...toProfile(r, viewer),
+        ...withGallery(toProfile(r, viewer), galleries),
         presence: presence[r.id] ?? { status: 'offline', updatedAt: 0 },
       })),
       total: Number(total.rows[0].n),
@@ -280,7 +290,8 @@ export class SocialStore {
     if (rows.length === 0) return null;
     const viewer = await this.viewerContext(this.pool, viewerId);
     const presence = await this.visiblePresence(viewerId, [targetId]);
-    return { ...toProfile(rows[0], viewer), presence: presence[targetId] ?? { status: 'offline', updatedAt: 0 } };
+    const galleries = await publicGalleries(this.pool, viewerId, [targetId]);
+    return { ...withGallery(toProfile(rows[0], viewer), galleries), presence: presence[targetId] ?? { status: 'offline', updatedAt: 0 } };
   }
 
   async lookupProfiles(viewerId: string, ids: string[]): Promise<PublicProfile[]> {
@@ -290,7 +301,8 @@ export class SocialStore {
       this.visibleUserRows(viewerId, unique, { includeBlockedByMe: true }),
       this.viewerContext(this.pool, viewerId),
     ]);
-    return rows.map((r) => toProfile(r, viewer));
+    const galleries = await publicGalleries(this.pool, viewerId, rows.map((r) => r.id));
+    return rows.map((r) => withGallery(toProfile(r, viewer), galleries));
   }
 
   // ---------- Presence ----------

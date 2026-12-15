@@ -11,7 +11,7 @@
 | **B1** | Nền tảng Backend (T0–T8, T7.1, B1-FINAL) | ✅ **Hoàn thành** – tag `b1-complete` |
 | **B2** | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ **Hoàn thành** – tag `b2-complete` (chờ nghiệm thu) |
 | **B3.1** | Thử thách 3 phút và Tin nhắn giữa người dùng thật | ✅ **Hoàn thành** – tag `b3.1-complete` (chờ nghiệm thu) |
-| B3.2 | Bảng tin, lưu trữ hình ảnh thật, ẩn gợi ý | Chưa bắt đầu |
+| **B3.2** | Bảng tin, lưu trữ hình ảnh thật, ẩn gợi ý | ✅ **Hoàn thành** – tag `b3.2-complete` (chờ nghiệm thu) |
 | B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
 
 Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-FINAL**.
@@ -62,7 +62,8 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 | B1-T8 | 122 | 210 | 332 | |
 | **B1-FINAL** | **126** | **215** | **341** | 0 lỗi, 0 bỏ qua, 0 todo |
 | B2 | 131 | 217 | 348 | |
-| **B3.1** | **135** | **219** | **354** | 0 lỗi |
+| B3.1 | 135 | 219 | 354 | 0 lỗi |
+| **B3.2** | **139** | **221** | **360** | 0 lỗi |
 
 - Ở mọi mốc, `bun run lint` và `bun run build` đều đạt. Bài kiểm thử cũ không bị xóa hay đơn giản hóa.
 - **Kiểm thử trình duyệt B1-FINAL** (Chrome headless, chỉ database test, cả dev và bản build production cục bộ):
@@ -82,8 +83,8 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 
 | # | Hạn chế | Xử lý dự kiến |
 |---|---|---|
-| L1 | ~~Khám phá, Kết bạn, Online/Offline, thông báo kết bạn~~ đã có Backend ở **B2**. Thử thách 3 phút, Tin nhắn đã có Backend ở **B3.1**. Còn là state trình duyệt: Bảng tin và thông báo của Bảng tin | B3.2 |
-| L2 | Ảnh thư viện / ảnh đại diện tải lên lưu IndexedDB trên máy (không mã hóa, không đồng bộ giữa thiết bị) | B3 (lưu trữ ảnh thật) |
+| L1 | ~~Khám phá, Kết bạn, Online/Offline, thông báo kết bạn~~ đã có Backend ở **B2**; ~~Thử thách 3 phút, Tin nhắn~~ ở **B3.1**; ~~Bảng tin, thông báo Bảng tin, Ẩn gợi ý~~ ở **B3.2**. Không còn dữ liệu xã hội của tài khoản thật nằm riêng ở trình duyệt | Đã xử lý |
+| L2 | ~~Ảnh thư viện / ảnh đại diện lưu IndexedDB trên máy~~ đã lưu PostgreSQL (bytea) ở **B3.2**; bản IndexedDB cũ được giữ nguyên trên máy (không tự xóa) | Đã xử lý |
 | L3 | Chưa cấu hình Resend thật. Quên mật khẩu: nếu nhà cung cấp email phản hồi chậm hơn 1 giây thì vẫn lộ chênh lệch thời gian (R1′) | Trước khi bật email thật (B4) |
 | L4 | `POST /api/auth/verify-email` trả về thông tin tài khoản cho cả người chưa đăng nhập – cần rà soát bớt dữ liệu không cần thiết | Trước production (B4) |
 | L5 | CSP của trang giao diện đang report-only; chưa có security header trong `vercel.json` | B4 (triển khai) |
@@ -113,6 +114,19 @@ Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6
 - **Kiểm thử:** `test:unit` 135 (+4), `test:db` 219 (+2: toàn bộ luồng + đồng thời; cập nhật kỳ vọng số bảng/migration), `lint`, `build` đạt. **Trình duyệt** (hai Chrome độc lập, hai tài khoản thật, chỉ database test): mời giữa người lạ, hủy, từ chối + chờ gửi lại, hết hạn do Backend, chấp nhận ⇒ vào phòng, chat phòng (~1,5–2 giây), F5 giữa phòng khôi phục phòng + tin nhắn, kết thúc sớm, quyết định bị ẩn tới khi cả hai kết nối, kết nối hai chiều ⇒ bạn bè, nhắn riêng + chưa đọc + lịch sử sau F5, Hủy kết bạn ⇒ chat chỉ đọc và API gửi bị 403, thẻ mở lời cho người Offline, chặn giữa phòng, mở chat từ thông báo. Console chỉ có 404 favicon.
 - **Lỗi tìm thấy khi kiểm thử và đã sửa:** người nhận chỉ thấy tin sau ~10 giây vì chu kỳ polling chưa đổi sang nhanh ngay khi vào phòng ⇒ thêm poll tức thì khi chuyển sang chế độ nhanh.
 - **Hạn chế B3.1:** (a) database dev cần `bun run db:migrate` (không đụng dev); (b) độ trễ ~2 giây (polling, chưa Ably); (c) hết hạn xử lý lười (khi có yêu cầu của một trong hai bên), không có tiến trình nền; (d) Bảng tin, ảnh thật, ẩn gợi ý vẫn thuộc B3.2; (e) tin nhắn tối đa 2000 ký tự, chat phòng 500; (f) trạng thái 'đang thử thách' của presence được suy ra từ phòng đang hoạt động.
+
+## 8. B3.2 – Hoàn thiện dữ liệu xã hội (chờ nghiệm thu)
+
+- **Backend:** migration `20261216090000000_feed-and-media` (6 bảng: `feed_posts`, `feed_comments`, `feed_interests`, `hidden_suggestions`, `user_photos` (bytea), `user_media_prefs`; đã vào schema readiness `schema/mediaSchema.ts`); `server/feed/feedStore.ts`, `server/media/mediaStore.ts`, `server/routes/feed.ts`, `server/routes/media.ts`, `server/routes/routeKit.ts`. Hợp đồng: `docs/API_CONTRACT.md` mục 10.
+  - **Bảng tin:** đăng / sửa / xóa bài, bình luận, "Quan tâm" – quy tắc nội dung dùng lại `feedLogic`; chỉ tác giả sửa / xóa; chặn hai chiều ẩn bài, bình luận, lượt quan tâm; tài khoản thật bắt đầu với Bảng tin trống (không dữ liệu mẫu).
+  - **Thông báo Bảng tin** (`feed_interest`, `feed_comment`) do Backend tạo trong cùng transaction với thao tác; xóa bình luận / bài ⇒ xóa thông báo tương ứng; badge và điều hướng đi qua cơ chế thông báo B2.
+  - **Ảnh:** ảnh đại diện và thư viện ảnh (tối đa 8) lưu `bytea`, trình duyệt nén JPEG trước khi tải (đại diện ≤ 512px/~380KB, thư viện ≤ 1280px/~850KB), mỗi yêu cầu một ảnh (dưới giới hạn 4,5MB của Vercel, không dùng Base64). Server kiểm tra chữ ký tệp (JPEG/PNG/WebP, không tin Content-Type) và kích thước. API ảnh riêng `/api/photos/:id`, `/api/avatars/:userId` kiểm tra quyền xem (chủ ảnh; không bị chặn; thư viện còn cần chủ bật công khai và hồ sơ xem được), ETag + `Cache-Control: private, no-cache`, 404 chung khi không đủ quyền. JSON công khai (Khám phá, hồ sơ, Bảng tin) **không còn trả Base64**: ảnh đại diện cũ dạng data URL được trả qua `/api/avatars/:userId` (dữ liệu trong database không bị sửa).
+  - **Ẩn gợi ý** lưu `hidden_suggestions` (riêng từng người), tải lại cùng `/api/feed/sync`.
+- **Frontend (UI giữ nguyên; chỉ sửa một dòng chú thích trong thư viện ảnh vì không còn đúng):** `feedApi.ts`, `mediaApi.ts`, `mediaMigration.ts`; `App.tsx` nối Bảng tin (cập nhật giao diện ngay, ghi nền, lỗi ⇒ báo + đồng bộ lại; polling 8 giây ở Bảng tin / 20 giây nơi khác), ảnh và Ẩn gợi ý cho tài khoản thật. Demo A ↔ B (development) không đổi, vẫn cục bộ.
+- **Bảo toàn dữ liệu cũ:** khi đăng nhập, ảnh thư viện cũ trong IndexedDB của **đúng tài khoản đang đăng nhập** (`real:<authUser.id>`) được nén và chuyển lên server; **không xóa / sửa bản ghi IndexedDB**; chạy lại không nhân đôi (khóa `X-Client-Key` = id bản ghi); ảnh lỗi được thử lại lần sau; mất kết nối ⇒ tạm hiển thị bản cục bộ. Cài đặt "công khai thư viện" cũ trong localStorage chỉ chuyển một lần và chỉ khi người dùng từng tắt (nghiêng về riêng tư). Ảnh đại diện cũ dạng data URL trong database được giữ nguyên.
+- **Kiểm thử:** `test:unit` 139 (+4), `test:db` 221 (+2: `server/feed.test.ts`; cập nhật kỳ vọng số bảng / số migration), `lint`, `build` đạt. **Trình duyệt** (hai Chrome độc lập, hai tài khoản thật, chỉ database test, cả dev và bản build production cục bộ): đăng / sửa bài, F5, quan tâm, bình luận, xóa bình luận, thông báo + badge + điều hướng, chuyển ảnh cũ IndexedDB, thêm ảnh qua UI (nén 4MB ⇒ ~680KB), đổi thứ tự, xóa, đặt ảnh phụ làm ảnh đại diện, đổi ảnh đại diện, người khác xem ảnh từ trình duyệt khác, tắt công khai ⇒ 404, Ẩn gợi ý + F5 + đăng nhập lại. Console không lỗi (chỉ 404 cố ý khi kiểm tra quyền riêng tư và favicon).
+- **Hạn chế B3.2:** (a) database dev cần `bun run db:migrate` (không đụng dev); (b) ảnh trong PostgreSQL làm tăng dung lượng database (tối đa ~8×0,9MB + ảnh đại diện mỗi người) – theo dõi khi triển khai; (c) Bảng tin tối đa 100 bài gần nhất, không phân trang / lọc phía server (lọc, tìm kiếm vẫn ở giao diện); (d) thông báo Bảng tin có độ trễ polling (≤ 15 giây); (e) ảnh cũ IndexedDB không còn dùng sau khi chuyển nhưng vẫn nằm trên máy (cố ý, không tự xóa); (f) bài viết chưa hỗ trợ ảnh (chức năng hiện tại không có); (g) chưa xóa ảnh đại diện đã thay thế ngay (ảnh chưa dùng được dọn ở lần tải ảnh đại diện kế tiếp).
+- **File chưa commit ở thư mục gốc** (không do B3.2 tạo, **không commit, không xóa**): `a-*.png`, `b-*.png` (ảnh chụp kiểm thử trình duyệt B3.1), `accounts*.json` (tài khoản và cookie phiên của các lần kiểm thử B3.1, chỉ trên database test). Đã thêm quy tắc vào `.gitignore` để không bị commit nhầm; chủ dự án tự xóa khi không cần.
 
 ## Quy tắc làm việc tiết kiệm token
 

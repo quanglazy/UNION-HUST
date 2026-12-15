@@ -325,3 +325,30 @@ Cùng quy tắc B2: cần phiên; route GHI cần `X-Requested-With` và `X-Unio
 | `PUT /api/messages/:partnerId/pin`, `DELETE /api/messages/:partnerId` | Ghim / xóa hội thoại **một phía**. |
 
 Presence thêm `inChallenge?: true` (suy ra từ phòng đang hoạt động). Thông báo do Backend sở hữu thêm: `challenge_invite_received`, `challenge_invite_result`, `icebreaker_received`, `icebreaker_replied`, `challenge_mutual_connected`, `challenge_decision_closed`, `direct_message_received`. `POST /api/challenge/invite` (B1, bản tạm) không còn được Frontend dùng. Kiểm thử: `server/interaction.test.ts`.
+
+## 10. Thay đổi hợp đồng ở B3.2 – Bảng tin, ảnh, Ẩn gợi ý
+
+Cùng quy tắc B2: cần phiên; route GHI cần `X-Requested-With` và `X-Union-Account-Id` (thiếu ⇒ `400 ACCOUNT_HEADER_REQUIRED`, lệch ⇒ `409 ACCOUNT_MISMATCH`). Chủ sở hữu luôn lấy từ phiên (`authorId` / `userId` trong thân yêu cầu bị bỏ qua). Lỗi nghiệp vụ: `{ error, code? }` (`VALIDATION` 400, `FORBIDDEN` 403, `NOT_FOUND` 404, `DUPLICATE_POST` 409…).
+
+| Method & đường dẫn | Mô tả |
+|---|---|
+| `GET /api/feed/sync` | `{ serverTime, posts[], hiddenSuggestionIds[] }` (≤ 100 bài mới nhất, kèm bình luận). Bài/bình luận/lượt quan tâm của người chặn hai chiều không có mặt. `interestedByUserIds` chỉ chứa id người xem. |
+| `POST /api/feed/posts` | `{ content, tag }` (8–500 ký tự, chống đăng trùng 60 giây ⇒ 409). Trả `201 { message, post }`. |
+| `PATCH /api/feed/posts/:postId` | `{ content, tag }`; chỉ tác giả (`403`), bài không có ⇒ `404`. |
+| `DELETE /api/feed/posts/:postId` | Chỉ tác giả. Xóa luôn bình luận, quan tâm và thông báo trỏ tới bài. |
+| `PUT /api/feed/posts/:postId/interest` | Bật / tắt "Quan tâm" ⇒ `{ isNowInterested, post }`. Tác giả (khác người quan tâm) nhận thông báo `feed_interest` (dedupe theo bài + người). |
+| `POST /api/feed/posts/:postId/comments` | `{ text }` (1–280 ký tự). Tác giả nhận thông báo `feed_comment`. Bài của người đã chặn mình ⇒ `404` chung. |
+| `DELETE /api/feed/posts/:postId/comments/:commentId` | Chỉ người bình luận; xóa luôn thông báo của bình luận. |
+| `PUT /api/hidden-suggestions/:userId` | "Ẩn gợi ý này" (idempotent; không tự ẩn mình). Đọc lại qua `/api/feed/sync`. |
+| `GET /api/photos/mine` | `{ gallery[], showGalleryPublic, avatarPhotoId }` của chính mình. |
+| `GET /api/photos/:photoId` | Nội dung ảnh (`Content-Type` đúng định dạng, ETag, `Cache-Control: private, no-cache`, `nosniff`). Ảnh đại diện: chủ ảnh hoặc người không bị chặn hai chiều. Thư viện: chủ ảnh, hoặc người xem được hồ sơ khi chủ đang bật công khai. Không đủ quyền ⇒ `404` chung. |
+| `GET /api/avatars/:userId` | Ảnh đại diện của một người: ảnh cũ dạng data URL được trả như tệp ảnh; ảnh preset / ảnh server ⇒ `302`. Bị chặn hai chiều ⇒ `404`. |
+| `PUT /api/photos/avatar` | Thân = bytes ảnh (`image/jpeg|png|webp`, ≤ 400KB); header `X-File-Name` (mã hóa URI). Trả `201 { id, url }`; dùng `url` làm `avatar` trong `PATCH /api/profile` (chỉ chấp nhận ảnh đại diện của chính mình hoặc ảnh đang dùng). |
+| `POST /api/photos/gallery` | Thân = bytes ảnh (≤ 900KB); `X-File-Name`, `X-Client-Key` (tùy chọn, chống nhân đôi khi chuyển ảnh cũ ⇒ `200 { created:false }`). Tối đa 8 ảnh (`400 GALLERY_FULL`). |
+| `PUT /api/photos/gallery/order` | `{ ids }` – phải đúng bộ ảnh hiện có (`400` nếu lệch). |
+| `DELETE /api/photos/gallery/:photoId` | Xóa ảnh của mình, đánh số lại thứ tự. |
+| `PUT /api/photos/settings` | `{ showGalleryPublic: boolean }`. |
+
+Lỗi ảnh: `400 INVALID_IMAGE` (rỗng / không phải thân ảnh), `413 IMAGE_TOO_LARGE`, `415 INVALID_IMAGE` (chữ ký tệp không phải JPEG / PNG / WebP – bất kể `Content-Type`). Thân yêu cầu ảnh > 1MB bị từ chối ngay (`413`).
+
+Thay đổi dữ liệu công khai: `avatar` của hồ sơ (Khám phá, `/api/users/*`, Bảng tin) là địa chỉ API ảnh thay vì data URL Base64; hồ sơ có thêm `galleryPhotos[]` (id, url, …) khi chủ bật hiển thị công khai. Thông báo do Backend sở hữu thêm: `feed_interest`, `feed_comment` (`target.kind = "feed_post"`, `target.targetId` = id bài). Kiểm thử: `server/feed.test.ts`.
