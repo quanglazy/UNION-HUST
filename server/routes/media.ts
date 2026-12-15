@@ -17,6 +17,8 @@ import { verifyMutationCsrf } from '../middleware/csrf.ts';
 import { type MediaStore, sniffImageMime } from '../media/mediaStore.ts';
 import { SocialError } from '../social/socialStore.ts';
 import type { RouteDeps } from './deps.ts';
+import { hashToken } from '../lib/credentials.ts';
+import { readSessionTokens } from '../lib/session.ts';
 import { cleanId, createHandlerFactory } from './routeKit.ts';
 
 const RAW_IMAGE_BODY = express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: '1mb' });
@@ -58,15 +60,32 @@ export function createMediaRouter({ sessions }: RouteDeps, media: MediaStore): R
     res.json(await media.myMedia(auth.user.id));
   }));
 
-  router.get('/api/photos/:photoId', handler('read', async (auth, req, res) => {
-    const served = await media.servePhoto(auth.user.id, cleanId(req.params.photoId));
-    if (!served) throw new SocialError(404, 'Ảnh này hiện không còn khả dụng.', 'NOT_FOUND');
-    if (notModified(req, served.etag)) {
-      res.status(304).set({ ETag: served.etag, 'Cache-Control': 'private, no-cache' }).end();
-      return;
+  // Đường nhanh: phiên + quyền xem + dữ liệu ảnh trong MỘT truy vấn (1 vòng tới database thay vì 4).
+  // Không bỏ kiểm tra nào: phiên không hợp lệ ⇒ 401; không tồn tại / không đủ quyền / bị chặn ⇒ 404 chung.
+  // ETag = id ảnh (không đổi); If-None-Match khớp ⇒ 304 và KHÔNG đọc dữ liệu ảnh.
+  router.get('/api/photos/:photoId', async (req, res, next) => {
+    try {
+      const photoId = cleanId(req.params.photoId);
+      const etag = `"${photoId}"`;
+      const wantData = req.get('If-None-Match') !== etag;
+      const served = await media.servePhotoForSession(readSessionTokens(req).map(hashToken), photoId, wantData);
+      if (served.kind === 'unauthenticated') {
+        res.status(401).json({ error: 'Vui lòng đăng nhập để sử dụng tính năng này.' });
+        return;
+      }
+      if (served.kind === 'not_found') {
+        res.status(404).json({ error: 'Ảnh này hiện không còn khả dụng.', code: 'NOT_FOUND' });
+        return;
+      }
+      if (!wantData) {
+        res.status(304).set({ ETag: served.etag, 'Cache-Control': 'private, no-cache' }).end();
+        return;
+      }
+      sendImage(req, res, served.etag, served.mimeType, served.data);
+    } catch (err) {
+      next(err);
     }
-    sendImage(req, res, served.etag, served.mimeType, await served.load());
-  }));
+  });
 
   router.get('/api/avatars/:userId', handler('read', async (auth, req, res) => {
     const served = await media.serveAvatarOf(auth.user.id, cleanId(req.params.userId, 100));

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -41,6 +41,7 @@ import {
   UserPresenceRecord,
 } from '../../types/union';
 import {
+  getAvatarPrefetchUrls,
   getNavigationBounds,
   hasActiveDiscoverFilter,
   orderInterestsWithSharedFirst,
@@ -1376,6 +1377,20 @@ export const DiscoverFriendsScreen: React.FC<DiscoverFriendsScreenProps> = ({
     profiles.length > 0 ? Math.min(currentIndex, profiles.length - 1) : 0;
   const profile = profiles[safeIndex];
   const filterActive = hasActiveDiscoverFilter(filter);
+
+  // Tải trước ảnh đại diện của 2 hồ sơ kế tiếp và 1 hồ sơ trước đó (chỉ ảnh qua API; mỗi địa chỉ một lần).
+  // Request vẫn đi qua API kiểm tra phiên + quyền xem; giữ tham chiếu để trình duyệt dùng lại ảnh đã tải.
+  const prefetchedRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  useEffect(() => {
+    if (prefetchedRef.current.size > 12) prefetchedRef.current.clear(); // giới hạn bộ nhớ
+    for (const url of getAvatarPrefetchUrls(profiles, safeIndex)) {
+      if (prefetchedRef.current.has(url)) continue;
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer'; // cùng chính sách với SafeImage để dùng lại cùng ảnh
+      img.src = url;
+      prefetchedRef.current.set(url, img);
+    }
+  }, [profiles, safeIndex]);
 
   // Keyboard navigation (ArrowLeft / ArrowRight) when not typing in form fields or modals
   useEffect(() => {

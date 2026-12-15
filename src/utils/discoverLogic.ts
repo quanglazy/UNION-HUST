@@ -267,3 +267,30 @@ export function pickRandomChallengePartner(
   const idx = Math.floor(clampedRand * finalPool.length);
   return finalPool[idx];
 }
+
+/**
+ * Ảnh đại diện cần tải trước quanh hồ sơ đang xem: `ahead` hồ sơ kế tiếp và `behind` hồ sơ trước đó.
+ * Chỉ trả địa chỉ ảnh qua API (/api/photos/..., /api/avatars/...) – ảnh tĩnh và data URL không cần tải trước.
+ * Không trùng, không gồm ảnh của hồ sơ đang xem (đã được hiển thị), không bao giờ tải cả danh sách.
+ */
+export function getAvatarPrefetchUrls(
+  profiles: ReadonlyArray<{ avatar?: string | null }>,
+  currentIndex: number,
+  ahead = 2,
+  behind = 1
+): string[] {
+  if (profiles.length === 0) return [];
+  const current = Math.min(Math.max(currentIndex, 0), profiles.length - 1);
+  const offsets: number[] = [];
+  for (let i = 1; i <= ahead; i++) offsets.push(i);
+  for (let i = 1; i <= behind; i++) offsets.push(-i);
+  const urls: string[] = [];
+  const currentUrl = profiles[current]?.avatar ?? '';
+  for (const offset of offsets) {
+    const url = profiles[current + offset]?.avatar;
+    if (!url || !url.startsWith('/api/')) continue;
+    if (url === currentUrl || urls.includes(url)) continue;
+    urls.push(url);
+  }
+  return urls;
+}

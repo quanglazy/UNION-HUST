@@ -287,19 +287,23 @@ export class MediaStore {
 
   // ---------- Phục vụ ảnh (API ảnh riêng, kiểm tra quyền xem) ----------
 
-  /** Ảnh theo id. Trả null (⇒ 404) khi không tồn tại hoặc người xem không đủ quyền. */
-  async servePhoto(viewerId: string, photoId: string): Promise<ServedPhoto | null> {
-    const res = await this.pool.query<{ user_id: string; role: string; mime_type: string; visible: boolean }>(
-      `SELECT p.user_id, p.role, p.mime_type,
-              (p.user_id = $1 OR (
-                NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id = $1 AND b.blocked_id = p.user_id) OR (b.blocker_id = p.user_id AND b.blocked_id = $1))
+  /** Biểu thức SQL "viewer được xem ảnh p (chủ u)"; viewer là biểu thức SQL (tham số hoặc cột). Dùng chung cho mọi đường phục vụ ảnh. */
+  private static visibleSql(viewer: string): string {
+    return `(p.user_id = ${viewer} OR (
+                NOT EXISTS (SELECT 1 FROM user_blocks b WHERE (b.blocker_id = ${viewer} AND b.blocked_id = p.user_id) OR (b.blocker_id = p.user_id AND b.blocked_id = ${viewer}))
                 AND (p.role = 'avatar' OR (
                   COALESCE(m.show_gallery_public, TRUE) = TRUE AND u.profile_completed = TRUE AND (
                     u.show_in_discover = TRUE
-                    OR EXISTS (SELECT 1 FROM friendships f WHERE f.pair_key = CASE WHEN $1 < u.id THEN $1 || '::' || u.id ELSE u.id || '::' || $1 END)
-                    OR EXISTS (SELECT 1 FROM friend_requests r WHERE r.status = 'pending' AND r.pair_key = CASE WHEN $1 < u.id THEN $1 || '::' || u.id ELSE u.id || '::' || $1 END)
+                    OR EXISTS (SELECT 1 FROM friendships f WHERE f.pair_key = CASE WHEN ${viewer} < u.id THEN ${viewer} || '::' || u.id ELSE u.id || '::' || ${viewer} END)
+                    OR EXISTS (SELECT 1 FROM friend_requests r WHERE r.status = 'pending' AND r.pair_key = CASE WHEN ${viewer} < u.id THEN ${viewer} || '::' || u.id ELSE u.id || '::' || ${viewer} END)
                   )))
-              )) AS visible
+              ))`;
+  }
+
+  /** Ảnh theo id. Trả null (⇒ 404) khi không tồn tại hoặc người xem không đủ quyền. */
+  async servePhoto(viewerId: string, photoId: string): Promise<ServedPhoto | null> {
+    const res = await this.pool.query<{ user_id: string; role: string; mime_type: string; visible: boolean }>(
+      `SELECT p.user_id, p.role, p.mime_type, ${MediaStore.visibleSql('$1')} AS visible
          FROM user_photos p
          JOIN users u ON u.id = p.user_id
          LEFT JOIN user_media_prefs m ON m.user_id = p.user_id
@@ -316,6 +320,48 @@ export class MediaStore {
         return data.rows[0]?.data ?? null;
       },
     };
+  }
+
+  /**
+   * Đường nhanh cho GET /api/photos/:id: xác thực phiên + kiểm tra quyền xem + (tùy chọn) lấy dữ liệu ảnh trong MỘT truy vấn.
+   *   - Phiên: giống SessionManager (băm token khớp bảng sessions, chưa hết hạn, người dùng còn tồn tại).
+   *   - Quyền: cùng biểu thức với servePhoto (visibleSql). Dữ liệu ảnh chỉ được trả khi đủ quyền VÀ wantData = true
+   *     (yêu cầu có điều kiện If-None-Match khớp ETag ⇒ wantData = false, không đọc bytea).
+   */
+  async servePhotoForSession(
+    tokenHashes: string[],
+    photoId: string,
+    wantData: boolean,
+    now = Date.now()
+  ): Promise<
+    | { kind: 'unauthenticated' }
+    | { kind: 'not_found' }
+    | { kind: 'ok'; mimeType: string; etag: string; data: Buffer | null }
+  > {
+    if (tokenHashes.length === 0) return { kind: 'unauthenticated' };
+    const res = await this.pool.query<{ viewer_id: string; found: boolean; visible: boolean | null; mime_type: string | null; data: Buffer | null }>(
+      `WITH v AS (
+         SELECT s.user_id AS viewer_id
+           FROM sessions s JOIN users vu ON vu.id = s.user_id
+          WHERE s.token_hash = ANY($1::text[]) AND s.expires_at >= $3
+          LIMIT 1
+       ), x AS (
+         SELECT v.viewer_id, p.id AS photo_id, p.mime_type, p.data,
+                ${MediaStore.visibleSql('v.viewer_id')} AS visible
+           FROM v
+           LEFT JOIN user_photos p ON p.id = $2
+           LEFT JOIN users u ON u.id = p.user_id
+           LEFT JOIN user_media_prefs m ON m.user_id = p.user_id
+       )
+       SELECT viewer_id, (photo_id IS NOT NULL) AS found, visible, mime_type,
+              CASE WHEN visible AND $4::boolean THEN data END AS data
+         FROM x`,
+      [tokenHashes, photoId, now, wantData]
+    );
+    const row = res.rows[0];
+    if (!row) return { kind: 'unauthenticated' };
+    if (!row.found || !row.visible) return { kind: 'not_found' };
+    return { kind: 'ok', mimeType: row.mime_type ?? 'application/octet-stream', etag: `"${photoId}"`, data: row.data };
   }
 
   /** Ảnh đại diện của một người (chủ yếu cho ảnh cũ dạng data URL). Không bị chặn hai chiều ⇒ xem được. */
