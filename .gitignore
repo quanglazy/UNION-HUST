@@ -12,3 +12,6 @@ coverage/
 # Tệp tạm của các lần kiểm thử trình duyệt ở thư mục gốc (chứa tài khoản / cookie phiên thử nghiệm) – không commit.
 /accounts*.json
 /[ab]-*.png
+
+# Thông tin đăng nhập tài khoản demo – tuyệt đối không commit.
+/DEMO_ACCOUNTS.local.md

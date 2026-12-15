@@ -134,3 +134,23 @@ test('pickRandomChallengePartner excludes hidden users and rotates away from pre
   );
   assert.equal(none, null);
 });
+
+test('getAvatarPrefetchUrls: chỉ ảnh qua API, 2 hồ sơ sau + 1 hồ sơ trước, không trùng, không vượt biên', async () => {
+  const { getAvatarPrefetchUrls } = await import('./discoverLogic');
+  const list = [
+    { avatar: '/api/photos/a' },
+    { avatar: '/api/photos/b' },
+    { avatar: '/src/assets/images/x.jpg' },
+    { avatar: '/api/photos/b' },
+    { avatar: 'data:image/png;base64,AAAA' },
+    { avatar: '/api/avatars/u1' },
+  ];
+  assert.deepEqual(getAvatarPrefetchUrls(list, 0), ['/api/photos/b']);
+  assert.deepEqual(getAvatarPrefetchUrls(list, 1), ['/api/photos/a']); // kế tiếp: ảnh tĩnh, ảnh trùng hồ sơ hiện tại ⇒ bỏ; trước: /a
+  assert.deepEqual(getAvatarPrefetchUrls(list, 3), ['/api/avatars/u1']);
+  assert.deepEqual(getAvatarPrefetchUrls(list, 4), ['/api/avatars/u1', '/api/photos/b']);
+  assert.deepEqual(getAvatarPrefetchUrls(list, 99), []); // chỉ số vượt biên ⇒ về hồ sơ cuối
+  assert.deepEqual(getAvatarPrefetchUrls([], 0), []);
+  assert.deepEqual(getAvatarPrefetchUrls([{ avatar: '/api/photos/a' }], 0), []);
+  assert.deepEqual(getAvatarPrefetchUrls(list, 0, 5, 5), ['/api/photos/b', '/api/avatars/u1']);
+});

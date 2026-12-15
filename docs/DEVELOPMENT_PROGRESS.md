@@ -141,6 +141,18 @@ Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6
 - **Triển khai:** hướng dẫn trong [`DEPLOYMENT.md`](DEPLOYMENT.md). **Chưa** push, deploy hay migrate production.
 - **Hạn chế B4:** chưa thử Safari/Firefox/thiết bị thật, Vercel, PostgreSQL cloud, Resend thật (L12); polling tốn yêu cầu; ảnh bytea tốn dung lượng DB; CSP vẫn Report-Only. File tạm `a-*.png`, `b-*.png`, `accounts*.json` ở thư mục gốc đã nằm trong `.gitignore`, không commit, không xóa.
 
+## 10. Tài khoản demo cho trình diễn (chờ nghiệm thu)
+
+- **Script:** `bun run seed:demo` (`scripts/seed-demo-accounts.ts`, dữ liệu + logic ở `server/demo/demoAccounts.ts`). 10 tài khoản giả lập `@demo.hust.edu.vn` (khớp `HUST_EMAIL_REGEX`, **không sửa** đăng nhập/đăng ký/chính sách xác thực), hồ sơ hoàn chỉnh, hiện trong Khám phá, `email_verified = FALSE`, không gửi email, không bài viết/tin nhắn/bạn bè. Mật khẩu băm bằng `hashPassword`.
+- **An toàn:** chỉ đọc `SEED_DATABASE_URL` (không đọc `DATABASE_URL`); bắt buộc host `*.neon.tech` và database `neondb` (kiểm tra cả `current_database()`); mặc định **dry-run** (transaction chỉ đọc), chỉ ghi khi có `--confirm-production`; một transaction; chỉ INSERT, email đã có ⇒ bỏ qua (idempotent, không sửa tài khoản thật); không in chuỗi kết nối.
+- **Cách chạy:** `SEED_DATABASE_URL=... bun run seed:demo` (dry-run) rồi thêm `-- --confirm-production`. Thông tin đăng nhập ở `DEMO_ACCOUNTS.local.md` (đã trong `.gitignore`; script dùng lại mật khẩu trong file này).
+- **Kiểm thử:** `server/demoSeed.test.ts` (trong `test:db`, chỉ database test): dữ liệu đúng danh mục, lớp bảo vệ database, dry-run không ghi, đủ 10, chạy lại không trùng, tài khoản thật không đổi, `verifyPassword`, đăng nhập API, Khám phá thấy đủ 10.
+- **Hạn chế:** **chưa chạy trên Neon thật** (chưa có `SEED_DATABASE_URL`); chủ dự án tự chạy dry-run rồi `--confirm-production`. Tài khoản demo chưa xác minh email (chức năng xã hội hiện chưa bị khóa theo xác minh).
+
+- **Ảnh đại diện demo:** `bun run seed:avatars` (`scripts/seed-demo-avatars.ts`, `server/demo/demoAvatars.ts`) gán 10 ảnh WebP trong `union-demo-avatars/union-demo-avatars` cho đúng 10 tài khoản demo theo tên file, bằng cơ chế sẵn có (`user_photos` role `avatar` + `users.avatar = /api/photos/<id>`, id cố định ⇒ idempotent). Cùng lớp bảo vệ `seed:demo` (SEED_DATABASE_URL, Neon + neondb, dry-run mặc định, `--confirm-production`, một transaction). Không tạo tài khoản, không xóa ảnh; tài khoản demo đã tự đổi ảnh thì bỏ qua. Kiểm thử: `server/demoAvatars.test.ts` (trong `test:db`). **Chưa ghi lên Neon thật.**
+
+- **Tối ưu tải ảnh đại diện (chờ nghiệm thu):** đo thực tế production: `GET /api/photos/:id` 304 mất 1,52 s, gần như toàn bộ là chờ server (Vercel iad1 ↔ Neon Singapore, 4 truy vấn nối tiếp). Đã sửa: (a) `vercel.json` thêm `"regions": ["sin1"]` (giữ nguyên mọi cấu hình khác); (b) `MediaStore.servePhotoForSession` + route `/api/photos/:id`: xác thực phiên + kiểm tra quyền (chặn, riêng tư) + lấy dữ liệu ảnh trong **1 truy vấn** (trước: 4 cho 200, 3 cho 304); 304 không đọc bytea (ETag = id ảnh, giữ nguyên); 401 / 404 chung giữ nguyên; `Cache-Control: private, no-cache` giữ nguyên; (c) Khám phá tải trước ảnh 2 hồ sơ sau + 1 hồ sơ trước (`getAvatarPrefetchUrls`, chỉ ảnh qua API, mỗi địa chỉ một lần). Kiểm thử: `server/photoApi.test.ts`, `discoverLogic.test.ts`. Hạn chế: chưa đo lại trên production sau khi deploy; ETag = id nên thay dữ liệu ảnh dưới cùng id (chỉ xảy ra khi chạy lại seed ảnh demo với ảnh khác) cần xóa cache trình duyệt.
+
 ## Quy tắc làm việc tiết kiệm token
 
 Đã thêm mục "Tiết kiệm token" và định dạng báo cáo 5 mục vào `CLAUDE.md`. Chỉ thay đổi tài liệu, không đổi mã nguồn nên chưa chạy lại test.
