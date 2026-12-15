@@ -131,7 +131,14 @@ Từ B1-T5 (K1–K3 đã sửa): JSON sai định dạng ⇒ `400`; body quá l�
 - Quên mật khẩu trả cùng phản hồi dù email có đăng ký hay không, và (B1-T7, R1) **không sớm hơn 1000ms** cho cả hai trường hợp (`DEFAULT_FORGOT_PASSWORD_MIN_RESPONSE_MS` trong `server/routes/auth.ts`; `createApp({ forgotPasswordMinResponseMs })` chỉ dùng cho kiểm thử). Đo với nhà cung cấp mô phỏng trễ 0/150/400ms: chênh trung vị ≤ 1,7ms. **Hạn chế còn lại (R1′):** Resend chậm hơn 1 giây thì chênh lệch lộ ra; xử lý triệt để cần hàng đợi email bền vững – không dùng gửi nền sau khi phản hồi (trên Vercel không bảo đảm hoàn thành).
 - Email chưa đăng ký: không tạo token, không gửi thư (không gửi email "giả").
 - **Liên kết trong email** (B1-T7, `getBaseAppUrl` trong `server/lib/request.ts`) – chỉ từ nguồn tin cậy:
-  1. `APP_URL` hợp lệ: URL gốc `http(s)://tên-miền[:cổng]` (không đường dẫn con/query/fragment/thông tin đăng nhập). **Bắt buộc ở production** và phải là `https://` (trừ localhost): thiếu/sai ⇒ `server.ts` từ chối khởi động, `api/index.ts` trả `503` (`assertAppStartupEnv`). Công cụ `db:*` không cần `APP_URL`.
+  1. `APP_URL` hợp lệ: URL gốc `http(s)://tên-miền[:cổng]` (không đường dẫn con/query/fragment/thông tin đăng nhập; dấu `/` cuối được bỏ). Thiếu/sai ở production ⇒ `server.ts` từ chối khởi động, `api/index.ts` trả `503` (`assertAppStartupEnv`). Công cụ `db:*` không cần `APP_URL`. Chính sách theo môi trường (B1-T7.1, `server/config/env.test.ts`):
+
+     | Môi trường | `APP_URL` | `http://` |
+     |---|---|---|
+     | development / test (máy phát triển, kiểm thử tự động) | tùy chọn | **được phép** (ví dụ `http://localhost:3000`) |
+     | staging (Vercel preview) | tùy chọn (không đặt ⇒ host do Vercel đặt, luôn https) | không bị chặn |
+     | production trên Vercel (`VERCEL`/`VERCEL_ENV`) | **bắt buộc** | **bị từ chối** – bắt buộc `https://` |
+     | production chạy trên chính máy (`npm start`, không phải Vercel) | **bắt buộc** | chỉ `http://localhost` / `127.0.0.1` / `[::1]` (để thử bản build cục bộ; liên kết chỉ mở được trên máy đó); mọi host khác bắt buộc `https://` |
   2. Vercel không đặt `APP_URL` (preview/staging): host + proto do Vercel đặt.
   3. Local không đặt `APP_URL`: header `Host` chỉ được dùng khi là `localhost`/`127.0.0.1`/`[::1]`; ngược lại `http://localhost:<cổng server>`. Không bao giờ dùng `Host`/`X-Forwarded-Host` tùy ý do client gửi.
 - Không trả hash/salt mật khẩu, token (kể cả dạng hash). Token email chỉ nằm trong liên kết gửi tới hộp thư (và hộp thư giả lập trên máy phát triển); token phiên chỉ nằm trong cookie `HttpOnly`. Database chỉ lưu SHA-256 của token.
@@ -143,7 +150,7 @@ Từ B1-T5 (K1–K3 đã sửa): JSON sai định dạng ⇒ `400`; body quá l�
   4. Mở `http://localhost:3000/api/dev/mail` **trên chính máy đó** (trang HTML, mới nhất ở trên) và bấm liên kết; hoặc `curl -H "Accept: application/json" "http://localhost:3000/api/dev/mail?to=<email>"`.
   5. Thư nằm trong bộ nhớ server (tối đa 50 thư, mất khi tắt server).
   - An toàn: chỉ bật khi đủ mọi điều kiện ở `API_CONTRACT.md` mục 3.10a; production/staging/Vercel bỏ qua `EMAIL_TRANSPORT=dev-outbox` (cảnh báo khi khởi động) và `/api/dev/mail` luôn `404`. Máy khác trong mạng LAN không đọc được (kiểm tra địa chỉ socket + `Host`, chống DNS rebinding).
-  - Lưu ý: trang `/verify-email` hiện báo lỗi dù xác minh thành công (lỗi Frontend F1, `API_CONTRACT.md` mục 4) – kiểm tra kết quả ở trang Cài đặt sau khi tải lại.
+  - Trang `/verify-email` hiển thị "Xác minh địa chỉ email thành công!" (F1 đã sửa ở B1-T7.1). Mở lại / F5 cùng liên kết ⇒ "… đã được sử dụng" (token dùng một lần) – trạng thái thật xem ở Cài đặt.
 
 ## 10. Request ID và log (B1-T5)
 

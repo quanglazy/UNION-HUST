@@ -138,6 +138,42 @@ test('B1-T7: APP_URL must be a bare origin in every environment', () => {
   assert.equal(parseServerEnv({ APP_URL: 'http://127.0.0.1:3107' }).env.appUrl, 'http://127.0.0.1:3107');
 });
 
+test('B1-T7.1: APP_URL policy per environment – http allowed in development/test, production requires https (only local loopback exception, never on Vercel)', () => {
+  const startup = (raw: Record<string, string | undefined>) => assertAppStartupEnv(parseServerEnv(raw).env);
+  // development / test: APP_URL tùy chọn, http://localhost (và http khác) được phép.
+  for (const raw of [
+    {},
+    { APP_URL: 'http://localhost:3000' },
+    { NODE_ENV: 'test', APP_URL: 'http://localhost:3000' },
+    { APP_ENV: 'test', APP_URL: 'http://127.0.0.1:3107' },
+    { APP_ENV: 'development', APP_URL: 'http://[::1]:3000' },
+  ]) {
+    assert.doesNotThrow(() => startup(raw), JSON.stringify(raw));
+  }
+  assert.equal(parseServerEnv({ NODE_ENV: 'test', APP_URL: 'http://localhost:3000/' }).env.appUrl, 'http://localhost:3000');
+  // production: https bắt buộc.
+  assert.doesNotThrow(() => startup({ APP_ENV: 'production', APP_URL: 'https://union-hust.example.com' }));
+  assert.doesNotThrow(() => startup({ VERCEL: '1', VERCEL_ENV: 'production', APP_URL: 'https://union-hust.example.com' }));
+  for (const raw of [
+    { APP_ENV: 'production', APP_URL: 'http://union-hust.example.com' },
+    { APP_ENV: 'production', APP_URL: 'http://192.168.1.10:3000' },
+    // Trên Vercel không có ngoại lệ loopback.
+    { VERCEL: '1', VERCEL_ENV: 'production', APP_URL: 'http://localhost:3000' },
+    { VERCEL_ENV: 'production', APP_URL: 'http://127.0.0.1:3000' },
+    { APP_ENV: 'production', VERCEL: '1', APP_URL: 'http://localhost:3000' },
+  ]) {
+    assert.throws(() => startup(raw), (err: unknown) => {
+      assert.ok(err instanceof EnvConfigError, JSON.stringify(raw));
+      assert.match(err.message, /https:\/\//);
+      return true;
+    });
+  }
+  // Ngoại lệ duy nhất: bản build production chạy trên chính máy (không phải Vercel) với APP_URL loopback.
+  for (const url of ['http://localhost:3108', 'http://127.0.0.1:3108', 'http://[::1]:3108']) {
+    assert.doesNotThrow(() => startup({ NODE_ENV: 'production', APP_URL: url }), url);
+  }
+});
+
 test('B1-T7: EMAIL_TRANSPORT accepts "", resend, dev-outbox; dev-outbox is ignored (warning) on staging/production', () => {
   assert.equal(parseServerEnv({}).env.emailTransport, '');
   assert.equal(parseServerEnv({ EMAIL_TRANSPORT: 'resend' }).env.emailTransport, 'resend');

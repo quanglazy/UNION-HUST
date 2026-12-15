@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -10,12 +10,12 @@ import {
   Mail,
   ShieldCheck,
 } from 'lucide-react';
-import { AuthCapabilities, AuthUser } from '../../types/union';
+import { AuthCapabilities } from '../../types/union';
 import {
   ApiError,
   requestPasswordReset,
   submitResetPassword,
-  verifyEmailToken,
+  verifyEmailTokenOnce,
 } from '../../utils/authApi';
 import {
   isValidHustEmail,
@@ -27,7 +27,7 @@ interface ForgotPasswordScreenProps {
   tokenFromUrl: string;
   capabilities: AuthCapabilities;
   onBackToLogin: () => void;
-  onEmailVerified?: (user: AuthUser | null) => void;
+  onEmailVerified?: () => void;
 }
 
 export const ForgotPasswordScreen: React.FC<ForgotPasswordScreenProps> = ({
@@ -46,6 +46,15 @@ export const ForgotPasswordScreen: React.FC<ForgotPasswordScreenProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  // F1 (B1-T7.1): callback mới nhất giữ trong ref để effect KHÔNG chạy lại mỗi lần App re-render
+  // (App truyền hàm inline ⇒ đổi tham chiếu mỗi lần render ⇒ trước đây gửi lại token đã dùng ⇒ 400).
+  const onEmailVerifiedRef = useRef(onEmailVerified);
+  useEffect(() => {
+    onEmailVerifiedRef.current = onEmailVerified;
+  }, [onEmailVerified]);
+  // Token đã xác minh thành công trên trang này: lỗi đến sau không được ghi đè kết quả thành công.
+  const verifiedTokenRef = useRef<string | null>(null);
+
   // Auto-verify email when visiting /verify-email?token=...
   useEffect(() => {
     if (mode !== 'verify-email') return;
@@ -58,12 +67,16 @@ export const ForgotPasswordScreen: React.FC<ForgotPasswordScreenProps> = ({
       setIsSubmitting(true);
       setErrorMessage(null);
       try {
-        const res = await verifyEmailToken(tokenFromUrl);
+        // Cùng token ⇒ cùng một request (StrictMode/re-render không gửi lại token đã dùng).
+        await verifyEmailTokenOnce(tokenFromUrl);
         if (!active) return;
+        const firstSuccess = verifiedTokenRef.current !== tokenFromUrl;
+        verifiedTokenRef.current = tokenFromUrl;
+        setErrorMessage(null);
         setSuccessMessage('Xác minh địa chỉ email thành công!');
-        onEmailVerified?.(res.user);
+        if (firstSuccess) onEmailVerifiedRef.current?.();
       } catch (err) {
-        if (!active) return;
+        if (!active || verifiedTokenRef.current === tokenFromUrl) return;
         setErrorMessage(
           err instanceof Error
             ? err.message
@@ -77,7 +90,7 @@ export const ForgotPasswordScreen: React.FC<ForgotPasswordScreenProps> = ({
     return () => {
       active = false;
     };
-  }, [mode, tokenFromUrl, onEmailVerified]);
+  }, [mode, tokenFromUrl]);
 
   const handleRequestReset = async (e: React.FormEvent) => {
     e.preventDefault();

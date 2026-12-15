@@ -186,6 +186,50 @@ export async function verifyEmailToken(
   });
 }
 
+// F1 (B1-T7.1): mỗi token xác minh chỉ được gửi lên Backend MỘT lần trong vòng đời trang.
+// Màn hình /verify-email có thể chạy lại effect (re-render, React StrictMode mount → unmount → mount);
+// mọi lần gọi với cùng token dùng chung một Promise nên request lặp (và lỗi 400 "đã được sử dụng"
+// của nó) không thể ghi đè kết quả thành công. Chỉ giữ trong bộ nhớ (KHÔNG localStorage), tối đa vài
+// token gần nhất; lỗi mạng (status 0) được bỏ khỏi bộ nhớ để lần mở lại trang có thể thử lại.
+type VerifyEmailResult = { ok: boolean; user: AuthUser | null };
+const MAX_TRACKED_VERIFY_TOKENS = 5;
+const verifyEmailRequests = new Map<string, Promise<VerifyEmailResult>>();
+
+export function verifyEmailTokenOnce(token: string): Promise<VerifyEmailResult> {
+  const existing = verifyEmailRequests.get(token);
+  if (existing) return existing;
+  const request = verifyEmailToken(token);
+  verifyEmailRequests.set(token, request);
+  while (verifyEmailRequests.size > MAX_TRACKED_VERIFY_TOKENS) {
+    const oldest = verifyEmailRequests.keys().next().value as string;
+    verifyEmailRequests.delete(oldest);
+  }
+  request.catch((err: unknown) => {
+    if (
+      err instanceof ApiError &&
+      err.status === 0 &&
+      verifyEmailRequests.get(token) === request
+    ) {
+      verifyEmailRequests.delete(token);
+    }
+  });
+  return request;
+}
+
+// F2 (B1-T7.1): xác minh email KHÔNG tạo/đổi trạng thái đăng nhập. Sau khi xác minh thành công,
+// trạng thái đăng nhập chỉ được làm mới từ GET /api/auth/me (cookie phiên hiện tại), và chỉ khi
+// phiên đó vẫn là ĐÚNG tài khoản đang đăng nhập trên giao diện. User trong phản hồi của
+// /api/auth/verify-email không bao giờ được dùng để đặt authUser.
+export function resolveAuthUserAfterEmailVerification(
+  current: AuthUser | null,
+  session: { authenticated: boolean; user: AuthUser | null }
+): AuthUser | null {
+  if (!current) return current;
+  if (!session.authenticated || !session.user) return current;
+  if (session.user.id !== current.id) return current;
+  return session.user;
+}
+
 export async function resendVerificationEmail(): Promise<{
   ok: boolean;
   message: string;

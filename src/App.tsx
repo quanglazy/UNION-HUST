@@ -89,6 +89,7 @@ import {
 import {
   fetchAuthSession,
   logoutSession,
+  resolveAuthUserAfterEmailVerification,
   SESSION_EXPIRED_EVENT,
   updateServerProfile,
 } from './utils/authApi';
@@ -710,6 +711,18 @@ export default function App() {
   useEffect(() => {
     void verifyAuthSession();
   }, [verifyAuthSession]);
+
+  // F2 (B1-T7.1): sau khi xác minh email, KHÔNG dùng user trong phản hồi xác minh để đặt authUser
+  // (xác minh không phải đăng nhập). Chỉ làm mới từ GET /api/auth/me theo cookie phiên hiện tại và chỉ
+  // cập nhật khi phiên đó đúng là tài khoản đang đăng nhập; chưa đăng nhập ⇒ giữ nguyên trạng thái.
+  const handleEmailVerified = useCallback(async () => {
+    try {
+      const session = await fetchAuthSession();
+      setAuthUser((prev) => resolveAuthUserAfterEmailVerification(prev, session));
+    } catch {
+      // Không làm mới được thì giữ nguyên trạng thái hiện tại (lần tải trang sau sẽ đồng bộ lại).
+    }
+  }, []);
 
   // Handle global 401 session expiry from any authenticated API request
   useEffect(() => {
@@ -4074,10 +4087,8 @@ export default function App() {
         mode="verify-email"
         tokenFromUrl={getQueryToken()}
         capabilities={capabilities}
-        onEmailVerified={(updatedUser) => {
-          if (updatedUser) {
-            setAuthUser(updatedUser);
-          }
+        onEmailVerified={() => {
+          void handleEmailVerified();
         }}
         onBackToLogin={() => {
           if (authUser) {

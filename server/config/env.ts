@@ -246,8 +246,14 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
       warnings.push(
         'Production chưa cấu hình APP_URL: server ứng dụng sẽ từ chối khởi động (bắt buộc từ B1-T7).'
       );
-    } else if (appUrl && appUrl.startsWith('http:') && !isLoopbackHostname(new URL(appUrl).hostname)) {
-      problems.push(`APP_URL trên production phải dùng https:// (hiện tại: "${appUrl}").`);
+    } else if (appUrl && appUrl.startsWith('http:')) {
+      // B1-T7.1: production bắt buộc https://. Ngoại lệ DUY NHẤT: chạy bản build production ngay trên máy
+      // (npm start, không phải Vercel) với APP_URL loopback (localhost/127.0.0.1/[::1]) – liên kết khi đó
+      // chỉ mở được trên chính máy đó. Trên Vercel (VERCEL/VERCEL_ENV) không có ngoại lệ.
+      const onVercel = Boolean(read(raw, 'VERCEL') || read(raw, 'VERCEL_ENV'));
+      if (onVercel || !isLoopbackHostname(new URL(appUrl).hostname)) {
+        problems.push(`APP_URL trên production phải dùng https:// (hiện tại: "${appUrl}").`);
+      }
     }
     if (!resendApiKey) {
       warnings.push(

@@ -1,5 +1,5 @@
 /**
- * B1-T7 – D2: endpoint cần đăng nhập '/api/auth/verify-email/resend' từng bị nhận nhầm là route công khai
+ * B1-T7 – D2 (+ B1-T7.1 F1/F2 ở cuối file): endpoint cần đăng nhập '/api/auth/verify-email/resend' từng bị nhận nhầm là route công khai
  * '/api/auth/verify-email' (so khớp startsWith) nên 401 của nó không phát sự kiện hết phiên.
  */
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -11,10 +11,13 @@ import {
   isPublicAuthEndpoint,
   loginWithUnionCredentials,
   resendVerificationEmail,
+  resolveAuthUserAfterEmailVerification,
   SESSION_EXPIRED_EVENT,
   updatePrivacySettings,
   verifyEmailToken,
+  verifyEmailTokenOnce,
 } from './authApi';
+import type { AuthUser } from '../types/union';
 
 const realFetch = globalThis.fetch;
 const g = globalThis as unknown as { window?: EventTarget };
@@ -88,5 +91,155 @@ describe('D2 – nhận diện route xác thực công khai và sự kiện hế
     nextBody = { authenticated: false, user: null };
     assert.deepEqual(await fetchAuthSession(), { authenticated: false, user: null });
     assert.equal(expiredEvents, 0);
+  });
+});
+
+/**
+ * B1-T7.1 – F1: màn hình /verify-email từng gửi cùng một token nhiều lần (effect chạy lại mỗi lần App
+ * re-render; StrictMode mount → unmount → mount) ⇒ request đầu 200 bị bỏ qua, request sau 400 "đã được sử
+ * dụng" ghi đè ⇒ báo lỗi dù email đã xác minh. F2: App đặt authUser bằng user trong phản hồi xác minh.
+ */
+describe('F1 – mỗi token xác minh chỉ gửi lên Backend một lần', () => {
+  let calls: Array<{ url: string; method: string; body: string }> = [];
+  let usedTokens = new Set<string>();
+  let failNetwork = false;
+  let delayMs = 0;
+  const storageWrites: string[] = [];
+  const g2 = globalThis as unknown as { localStorage?: unknown; sessionStorage?: unknown };
+  const fakeStorage = () => ({
+    getItem: () => null,
+    setItem: (k: string, v: string) => { storageWrites.push(`${k}=${v}`); },
+    removeItem: () => {},
+    clear: () => {},
+  });
+  let tokenSeq = 0;
+  const newToken = () => `${(++tokenSeq).toString(16).padStart(8, '0')}${'a'.repeat(56)}`;
+  const user = { id: 'u-1', email: 'a@sis.hust.edu.vn', emailVerified: true };
+
+  beforeEach(() => {
+    calls = [];
+    usedTokens = new Set();
+    failNetwork = false;
+    delayMs = 0;
+    storageWrites.length = 0;
+    g.window = new EventTarget();
+    g2.localStorage = fakeStorage();
+    g2.sessionStorage = fakeStorage();
+    // Backend giả lập: token dùng một lần – lần đầu 200, các lần sau 400.
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = String(init?.body ?? '');
+      calls.push({ url: String(input), method: String(init?.method), body });
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      if (failNetwork) throw new TypeError('Failed to fetch');
+      const { token } = JSON.parse(body) as { token: string };
+      if (token.startsWith('bad') || usedTokens.has(token)) {
+        return new Response(JSON.stringify({ error: 'Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng.' }), { status: 400 });
+      }
+      usedTokens.add(token);
+      return new Response(JSON.stringify({ ok: true, user }), { status: 200 });
+    }) as typeof fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    delete g.window;
+    delete g2.localStorage;
+    delete g2.sessionStorage;
+  });
+
+  it('nhiều lần gọi đồng thời cùng token (re-render / StrictMode) ⇒ đúng 1 request, tất cả nhận kết quả thành công', async () => {
+    const token = newToken();
+    delayMs = 20;
+    const results = await Promise.all([1, 2, 3, 4].map(() => verifyEmailTokenOnce(token)));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], { url: '/api/auth/verify-email', method: 'POST', body: JSON.stringify({ token }) });
+    for (const r of results) assert.equal(r.ok, true);
+  });
+
+  it('gọi lại SAU khi đã thành công (effect chạy lại, mount lại) ⇒ không gửi lại, không bị 400 ghi đè', async () => {
+    const token = newToken();
+    assert.equal((await verifyEmailTokenOnce(token)).ok, true);
+    // Nếu gửi lại, Backend giả lập sẽ trả 400 (token đã dùng) – điều này KHÔNG được xảy ra.
+    assert.equal((await verifyEmailTokenOnce(token)).ok, true);
+    assert.equal((await verifyEmailTokenOnce(token)).ok, true);
+    assert.equal(calls.length, 1);
+  });
+
+  it('bản cũ (verifyEmailToken gọi lặp) tái hiện lỗi: lần 2 nhận 400 ⇒ lý do cần verifyEmailTokenOnce', async () => {
+    const token = newToken();
+    assert.equal((await verifyEmailToken(token)).ok, true);
+    await assert.rejects(verifyEmailToken(token), (err: unknown) => err instanceof ApiError && err.status === 400);
+    assert.equal(calls.length, 2);
+  });
+
+  it('token sai / đã dùng ⇒ lỗi 400 với thông báo của Backend, không gửi lặp', async () => {
+    const bad = `bad${newToken().slice(3)}`;
+    for (let i = 0; i < 3; i += 1) {
+      await assert.rejects(verifyEmailTokenOnce(bad), (err: unknown) => {
+        assert.ok(err instanceof ApiError);
+        assert.equal(err.status, 400);
+        assert.match(err.message, /không hợp lệ/);
+        return true;
+      });
+    }
+    assert.equal(calls.length, 1);
+    // Token đã được dùng ở nơi khác (tab khác) trước khi trang này mở ⇒ 400 như cũ.
+    const used = newToken();
+    usedTokens.add(used);
+    await assert.rejects(verifyEmailTokenOnce(used), (err: unknown) => err instanceof ApiError && err.status === 400);
+  });
+
+  it('các token khác nhau ⇒ request riêng; lỗi mạng không bị ghi nhớ (mở lại trang thử lại được)', async () => {
+    const a = newToken();
+    const b = newToken();
+    await verifyEmailTokenOnce(a);
+    await verifyEmailTokenOnce(b);
+    assert.equal(calls.length, 2);
+
+    const c = newToken();
+    failNetwork = true;
+    await assert.rejects(verifyEmailTokenOnce(c), (err: unknown) => err instanceof ApiError && err.status === 0);
+    failNetwork = false;
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal((await verifyEmailTokenOnce(c)).ok, true);
+    assert.equal(calls.length, 4);
+  });
+
+  it('chỉ giữ vài token gần nhất trong bộ nhớ; không ghi token vào localStorage/sessionStorage; không phát sự kiện hết phiên', async () => {
+    let expired = 0;
+    g.window!.addEventListener(SESSION_EXPIRED_EVENT, () => { expired += 1; });
+    const first = newToken();
+    await verifyEmailTokenOnce(first);
+    for (let i = 0; i < 6; i += 1) await verifyEmailTokenOnce(newToken());
+    // token đầu đã bị đẩy khỏi bộ nhớ ⇒ gọi lại sẽ gửi request mới (và nhận 400 vì đã dùng)
+    await assert.rejects(verifyEmailTokenOnce(first), (err: unknown) => err instanceof ApiError && err.status === 400);
+    assert.equal(calls.length, 8);
+    assert.deepEqual(storageWrites, []);
+    assert.equal(expired, 0);
+  });
+});
+
+describe('F2 – xác minh email không tạo/đổi trạng thái đăng nhập', () => {
+  const base = { email: 'x@sis.hust.edu.vn', profileCompleted: true } as const;
+  const a = { ...base, id: 'user-a', email: 'a@sis.hust.edu.vn', emailVerified: false } as unknown as AuthUser;
+  const aVerified = { ...a, emailVerified: true } as AuthUser;
+  const b = { ...base, id: 'user-b', email: 'b@sis.hust.edu.vn', emailVerified: true } as unknown as AuthUser;
+
+  it('chưa đăng nhập ⇒ vẫn chưa đăng nhập (kể cả khi Backend trả user trong phản hồi xác minh)', () => {
+    assert.equal(resolveAuthUserAfterEmailVerification(null, { authenticated: false, user: null }), null);
+    assert.equal(resolveAuthUserAfterEmailVerification(null, { authenticated: true, user: b }), null);
+  });
+
+  it('đang đăng nhập đúng tài khoản ⇒ cập nhật theo /api/auth/me (emailVerified = true)', () => {
+    assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: true, user: aVerified }), aVerified);
+  });
+
+  it('đang đăng nhập A, mở liên kết của B ⇒ vẫn là A (không chuyển phiên sang B)', () => {
+    assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: true, user: a }), a);
+    assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: true, user: b }), a);
+  });
+
+  it('/api/auth/me không xác nhận phiên ⇒ giữ nguyên, không tự tạo trạng thái từ dữ liệu khác', () => {
+    assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: false, user: null }), a);
+    assert.equal(resolveAuthUserAfterEmailVerification(a, { authenticated: true, user: null }), a);
   });
 });

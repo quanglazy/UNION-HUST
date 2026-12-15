@@ -15,6 +15,7 @@
  *   K4 ở B1-T6; tất cả đã trở thành test thường.
  * - B1-T6: kiểm thử K4 (IP tin cậy), K5 (timing), K6 (transaction/đồng thời), Retry-After, cookie
  *   SameSite=Lax, CSRF/CORS, security headers (helmet), D7, che dữ liệu trong log, dọn dữ liệu hết hạn.
+ * - B1-T7.1: xác minh email không tạo/đổi phiên (F2).
  * - B1-T7: token xác minh/đặt lại (hash, hạn, một lần, đồng thời, rollback), gửi lại, giới hạn gửi email,
  *   quên mật khẩu (không gửi thư tới email chưa đăng ký, thời gian phản hồi), APP_URL / chống giả mạo host,
  *   hộp thư giả lập cho developer (chỉ localhost, không bao giờ trên production), requireVerifiedEmail.
@@ -2095,6 +2096,45 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
       const wrong = await api('POST', '/api/auth/verify-email', { body: { token: okToken.replace(/.$/, (c) => (c === '0' ? '1' : '0')) } });
       assertErrorBody(wrong, 400);
       assert.equal(wrong.data.error, 'Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng.');
+    });
+
+    it('B1-T7.1 (F2): xác minh email KHÔNG tạo hay đổi phiên – không Set-Cookie; chưa đăng nhập vẫn chưa đăng nhập; đang đăng nhập A mà mở liên kết của B thì /me vẫn là A', async () => {
+      emailServiceOn();
+      // Chưa đăng nhập: xác minh thành công nhưng không có phiên nào được tạo.
+      const anon = await registerUser();
+      const anonToken = tokenFrom(lastEmailTo(anon.email), '/verify-email');
+      const v1 = await api('POST', '/api/auth/verify-email', { body: { token: anonToken } });
+      assert.equal(v1.status, 200);
+      assert.equal(v1.setCookies.length, 0, 'xác minh email không đặt cookie');
+      const me0 = await api('GET', '/api/auth/me');
+      assert.equal(me0.data.authenticated, false);
+
+      // Đang đăng nhập A, mở liên kết xác minh của B (cookie của A đi kèm request).
+      const a = await registerUser();
+      const b = await registerUser();
+      const bToken = tokenFrom(lastEmailTo(b.email), '/verify-email');
+      const v2 = await api('POST', '/api/auth/verify-email', { cookie: a.cookie, body: { token: bToken } });
+      assert.equal(v2.status, 200);
+      assert.equal(v2.setCookies.length, 0, 'phiên của A không bị thay');
+      const meA = await api('GET', '/api/auth/me', { cookie: a.cookie });
+      assert.equal(meA.data.authenticated, true);
+      assert.equal(meA.data.user.id, a.id, '/me vẫn là A');
+      assert.equal(meA.data.user.emailVerified, false, 'A chưa xác minh – không bị đổi theo B');
+      assert.equal((await sql('SELECT email_verified FROM users WHERE id = $1', [b.id]))[0].email_verified, true);
+      assert.equal((await sql('SELECT email_verified FROM users WHERE id = $1', [a.id]))[0].email_verified, false);
+
+      // Đang đăng nhập đúng tài khoản: /me (nguồn xác thực của giao diện) phản ánh emailVerified = true, cùng phiên.
+      const aToken = tokenFrom(lastEmailTo(a.email), '/verify-email');
+      const v3 = await api('POST', '/api/auth/verify-email', { cookie: a.cookie, body: { token: aToken } });
+      assert.equal(v3.status, 200);
+      assert.equal(v3.setCookies.length, 0);
+      const meA2 = await api('GET', '/api/auth/me', { cookie: a.cookie });
+      assert.equal(meA2.data.user.id, a.id);
+      assert.equal(meA2.data.user.emailVerified, true);
+      // F5 sau khi xác minh: token đã dùng ⇒ 400 (Backend giữ nguyên cơ chế một lần), phiên A không đổi.
+      const again = await api('POST', '/api/auth/verify-email', { cookie: a.cookie, body: { token: aToken } });
+      assertErrorBody(again, 400);
+      assert.equal((await api('GET', '/api/auth/me', { cookie: a.cookie })).data.user.id, a.id);
     });
 
     it('gửi lại email xác minh: mỗi lần thay token cũ (chỉ còn MỘT token chưa dùng); token cũ → 400, token mới → 200', async () => {
