@@ -94,6 +94,14 @@ import {
   updateServerProfile,
 } from './utils/authApi';
 import {
+  applySameAccountUpdate,
+  classifyAccountTransition,
+  isOwnAccountId,
+  resolveActiveViewerId,
+  resolveRealViewerId,
+  shouldLeaveDemoOnTransition,
+} from './utils/identity';
+import {
   authUserToStudentProfile,
   getOnboardingDraftStorageKey,
   resolveRouteGuard,
@@ -449,6 +457,10 @@ export default function App() {
   const [realShowGalleryPublic, setRealShowGalleryPublic] =
     useState<boolean>(true);
   const ownerObjectUrlsRef = useRef<Map<string, string[]>>(new Map());
+  // B1-T8: id tài khoản thật đang đăng nhập (authUser.id) – dùng để bỏ qua phản hồi đến muộn của tài khoản khác.
+  const accountIdRef = useRef<string | null>(null);
+  // undefined = chưa có kết quả kiểm tra phiên lần đầu (tải trang / F5).
+  const lastAccountIdRef = useRef<string | null | undefined>(undefined);
 
   const revokeUrlsForOwner = useCallback((ownerKey: string) => {
     const prevUrls = ownerObjectUrlsRef.current.get(ownerKey);
@@ -472,6 +484,15 @@ export default function App() {
         nextUrls.push(url);
         return storedRecordToPhotoItem(rec, url);
       });
+
+      // B1-T8: ảnh của tài khoản thật khác (đã đăng xuất / đổi tài khoản) tải xong muộn ⇒ bỏ qua, không giữ trong bộ nhớ.
+      if (
+        ownerKey.startsWith('real:') &&
+        ownerKey !== getRealMediaOwnerKey(accountIdRef.current ?? '')
+      ) {
+        nextUrls.forEach((url) => URL.revokeObjectURL(url));
+        return;
+      }
 
       const oldUrls = ownerObjectUrlsRef.current.get(ownerKey) || [];
       ownerObjectUrlsRef.current.set(ownerKey, nextUrls);
@@ -629,6 +650,84 @@ export default function App() {
     []
   );
 
+  // B1-T8: state mô phỏng của tài khoản thật (kết bạn, presence, tin nhắn, bảng tin, thông báo, ẩn gợi ý…) chỉ
+  // thuộc về MỘT tài khoản. Đặt lại về trạng thái sạch với người xem = authUser.id khi đổi tài khoản.
+  const resetRealAccountScopedState = useCallback((viewerId: string) => {
+    setHiddenSuggestionIds([]);
+    setDiscoverFilter(DEFAULT_DISCOVER_FILTER);
+    setDiscoverIndex(0);
+    setStandardFriendshipState(createInitialStandardFriendshipState());
+    setStandardRealtimeState(
+      createInitialStandardRealtimeState(Date.now(), viewerId)
+    );
+    setViewedInviteId(null);
+    setDismissedModalInviteId(null);
+    setBusyActionKey(null);
+    setActionErrorById({});
+    setStandardFeedPosts(createInitialStandardFeedPosts());
+    setStandardAppNotifications([]);
+    setFocusedFeedPostId(null);
+    setIsNotificationCenterOpen(false);
+    setStandardMessagingState(createInitialStandardMessagingState());
+    setActiveChatUserId(null);
+    setChatActionError(undefined);
+    setSpaces(INITIAL_SHARED_SPACES);
+    setActiveSpaceId('space-photo');
+    setIsOneTapSheetOpen(false);
+    setMessagesSubTab('chat');
+    setOfflineIcebreakerTarget(null);
+    setReportTarget(null);
+    setMediaStorageError(null);
+  }, []);
+
+  // B1-T8: gọi ở MỌI nơi đổi tài khoản thật trên giao diện (kiểm tra phiên, đăng nhập, đăng xuất, hết phiên),
+  // cùng lượt cập nhật với setAuthUser ⇒ không có khung hình nào hiển thị dữ liệu của tài khoản trước.
+  // Không xóa dữ liệu lưu trữ (localStorage / IndexedDB / Demo) – chỉ đặt lại state trong bộ nhớ.
+  const switchAccountContext = useCallback(
+    (nextUser: AuthUser | null) => {
+      const nextId = nextUser?.id ?? null;
+      const previousId = lastAccountIdRef.current;
+      const transition = classifyAccountTransition(previousId, nextId);
+      lastAccountIdRef.current = nextId;
+      accountIdRef.current = nextId;
+      if (transition === 'none') return;
+
+      resetRealAccountScopedState(resolveRealViewerId(nextUser));
+      if (previousId) {
+        // Giải phóng ảnh (Object URL) của tài khoản trước khỏi bộ nhớ; ảnh trong IndexedDB giữ nguyên.
+        const previousKey = getRealMediaOwnerKey(previousId);
+        revokeUrlsForOwner(previousKey);
+        setMediaByOwner((prev) => {
+          if (!(previousKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[previousKey];
+          return next;
+        });
+      }
+      if (nextId === null) {
+        setMyProfile(INITIAL_ME);
+        setRealShowGalleryPublic(true);
+      }
+      if (shouldLeaveDemoOnTransition(transition)) {
+        setDemoSnapshot((prev) =>
+          prev.enabled ? { ...prev, enabled: false } : prev
+        );
+      }
+    },
+    [resetRealAccountScopedState, revokeUrlsForOwner]
+  );
+
+  // B1-T8: dữ liệu tài khoản trả về từ Backend (lưu hồ sơ, ảnh đại diện, quyền riêng tư) chỉ được áp dụng khi
+  // vẫn đúng tài khoản đang đăng nhập; phản hồi đến muộn của tài khoản khác bị bỏ qua.
+  const applyServerUserUpdate = useCallback((updatedUser: AuthUser): boolean => {
+    if (accountIdRef.current !== updatedUser.id) return false;
+    setAuthUser((prev) => applySameAccountUpdate(prev, updatedUser));
+    setMyProfile((prev) =>
+      prev.id === updatedUser.id ? authUserToStudentProfile(updatedUser) : prev
+    );
+    return true;
+  }, []);
+
   // Sync browser online/offline status
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -687,6 +786,7 @@ export default function App() {
         databaseProvider: res.databaseProvider || 'sqlite',
       });
       if (res.authenticated && res.user) {
+        switchAccountContext(res.user);
         setAuthUser(res.user);
         const hydratedProfile = authUserToStudentProfile(res.user);
         setMyProfile(hydratedProfile);
@@ -694,10 +794,12 @@ export default function App() {
           normalizeQuickChallengeTopics(hydratedProfile.interests)
         );
       } else {
+        switchAccountContext(null);
         setAuthUser(null);
       }
       setAuthStatus('ready');
     } catch (err) {
+      switchAccountContext(null);
       setAuthUser(null);
       setAuthLoadError(
         err instanceof Error
@@ -706,7 +808,7 @@ export default function App() {
       );
       setAuthStatus('ready');
     }
-  }, []);
+  }, [switchAccountContext]);
 
   useEffect(() => {
     void verifyAuthSession();
@@ -736,11 +838,13 @@ export default function App() {
         navigatePath('/login', true);
         return null;
       });
+      // B1-T8: hết phiên ⇒ state của tài khoản cũ không còn hiển thị cho lần đăng nhập sau.
+      switchAccountContext(null);
     };
     window.addEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
     return () =>
       window.removeEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
-  }, [navigatePath]);
+  }, [navigatePath, switchAccountContext]);
 
   // Load per-user first-run quickstart banner preference (non-blocking, dismissible)
   useEffect(() => {
@@ -794,6 +898,7 @@ export default function App() {
         emailServiceConfigured?: boolean;
       }
     ) => {
+      switchAccountContext(user);
       setAuthUser(user);
       const nextProfile = authUserToStudentProfile(user);
       setMyProfile(nextProfile);
@@ -816,11 +921,13 @@ export default function App() {
         navigatePath('/onboarding', true);
       }
     },
-    [navigatePath]
+    [navigatePath, switchAccountContext]
   );
 
   const handleProfileCompleted = useCallback(
     (updatedUser: AuthUser) => {
+      // B1-T8: phản hồi hoàn tất hồ sơ đến sau khi đã đăng xuất / đổi tài khoản ⇒ bỏ qua.
+      if (accountIdRef.current !== updatedUser.id) return;
       setAuthUser(updatedUser);
       const nextProfile = authUserToStudentProfile(updatedUser);
       setMyProfile(nextProfile);
@@ -846,39 +953,27 @@ export default function App() {
     } catch {
       // Clear client state even if network hiccups
     } finally {
+      // B1-T8: đặt lại toàn bộ state theo tài khoản (danh sách trước đây nằm ở đây, nay dùng chung với
+      // đăng nhập / hết phiên trong switchAccountContext → resetRealAccountScopedState).
+      switchAccountContext(null);
       setAuthUser(null);
-      setMyProfile(INITIAL_ME);
-      setHiddenSuggestionIds([]);
-      setDiscoverFilter(DEFAULT_DISCOVER_FILTER);
-      setDiscoverIndex(0);
-      setStandardFriendshipState(createInitialStandardFriendshipState());
-      setStandardRealtimeState(createInitialStandardRealtimeState());
-      setViewedInviteId(null);
-      setDismissedModalInviteId(null);
-      setBusyActionKey(null);
-      setActionErrorById({});
       setActionToast(null);
-      setStandardFeedPosts(createInitialStandardFeedPosts());
-      setStandardAppNotifications([]);
-      setFocusedFeedPostId(null);
-      setIsNotificationCenterOpen(false);
-      setStandardMessagingState(createInitialStandardMessagingState());
-      setActiveChatUserId(null);
-      setChatActionError(undefined);
-      setSpaces(INITIAL_SHARED_SPACES);
-      setActiveSpaceId('space-photo');
-      setIsOneTapSheetOpen(false);
-      setMessagesSubTab('chat');
       setGuardNotice('Bạn đã đăng xuất khỏi tài khoản UNION HUST.');
       navigatePath('/login', true);
       setIsLoggingOut(false);
     }
-  }, [authUser, navigatePath]);
+  }, [authUser, navigatePath, switchAccountContext]);
 
   // Derived Active Viewer & Isolated Store Selection (Standard vs Demo A/B)
   const isDemoMode = demoSnapshot.enabled;
   const activePersona: DemoPersonaId = demoSnapshot.activePersona;
-  const activeViewerId = isDemoMode ? activePersona : 'me';
+  // B1-T8: tài khoản thật dùng authUser.id (trước đây là id giả 'me'); Demo dùng 'demo-a' / 'demo-b'.
+  const realViewerId = resolveRealViewerId(authUser);
+  const activeViewerId = resolveActiveViewerId({
+    isDemoMode,
+    activePersona,
+    authUser,
+  });
 
   const realMediaOwnerKey = authUser
     ? getRealMediaOwnerKey(authUser.id)
@@ -977,7 +1072,7 @@ export default function App() {
           allowChallengeInvites: stored?.allowChallengeInvites ?? true,
         };
       }
-      if (userId === 'me' && authUser) {
+      if (authUser && isOwnAccountId(userId, authUser)) {
         return authUser.privacy;
       }
       return {
@@ -1061,15 +1156,24 @@ export default function App() {
 
   const activeProfilesById = useMemo(() => {
     const map: Record<string, StudentProfile> = {
-      me: resolvedRealProfile,
       'demo-a': resolvedDemoProfileA,
       'demo-b': resolvedDemoProfileB,
     };
+    // B1-T8: hồ sơ thật được tra theo authUser.id và KHÔNG có mặt trong Demo (dữ liệu thật không lọt vào Demo).
+    if (!isDemoMode) {
+      map[realViewerId] = resolvedRealProfile;
+    }
     DISCOVER_PROFILES.forEach((p) => {
       map[p.id] = p;
     });
     return map;
-  }, [resolvedRealProfile, resolvedDemoProfileA, resolvedDemoProfileB]);
+  }, [
+    isDemoMode,
+    realViewerId,
+    resolvedRealProfile,
+    resolvedDemoProfileA,
+    resolvedDemoProfileB,
+  ]);
 
   const excludedDiscoverIds = useMemo(
     () => [...activeBlockedIds, ...activeHiddenIds],
@@ -3050,14 +3154,14 @@ export default function App() {
         bio: updated.bio,
         purposes: updated.purposes,
       });
-      setAuthUser(updatedUser);
-      const syncedProfile = authUserToStudentProfile(updatedUser);
-      setMyProfile(syncedProfile);
-      setChallengeQuickTags(syncedProfile.interests);
+      // B1-T8: phản hồi đến muộn sau khi đã đổi tài khoản ⇒ không ghi đè tài khoản hiện tại.
+      if (!applyServerUserUpdate(updatedUser)) return;
+      setChallengeQuickTags(authUserToStudentProfile(updatedUser).interests);
       showToast('Đã lưu thay đổi hồ sơ tài khoản UNION HUST.', 'success');
     },
     [
       activePersona,
+      applyServerUserUpdate,
       buildDemoProfileOverrideFrom,
       demoSnapshot.demoProfiles,
       isDemoMode,
@@ -3111,12 +3215,12 @@ export default function App() {
         bio: myProfile.bio,
         purposes: myProfile.purposes,
       });
-      setAuthUser(updatedUser);
-      setMyProfile(authUserToStudentProfile(updatedUser));
+      if (!applyServerUserUpdate(updatedUser)) return;
       showToast('Đã cập nhật ảnh đại diện chính của bạn.', 'success');
     },
     [
       activePersona,
+      applyServerUserUpdate,
       activeViewerProfile.name,
       buildDemoProfileOverrideFrom,
       isDemoMode,
@@ -3249,8 +3353,7 @@ export default function App() {
           bio: myProfile.bio,
           purposes: myProfile.purposes,
         });
-        setAuthUser(updatedUser);
-        setMyProfile(authUserToStudentProfile(updatedUser));
+        if (!applyServerUserUpdate(updatedUser)) return;
         showToast('Đã đặt ảnh phụ làm ảnh đại diện chính của bạn.', 'success');
       } catch (err) {
         setMediaStorageError(
@@ -3263,6 +3366,7 @@ export default function App() {
     [
       activePersona,
       activeViewerProfile.name,
+      applyServerUserUpdate,
       buildDemoProfileOverrideFrom,
       isDemoMode,
       myProfile,
@@ -4253,8 +4357,8 @@ export default function App() {
             onUnblockUser={handleUnblockUser}
             onBackToProfile={() => navigateToScreen('screen02')}
             onUserUpdated={(updatedUser) => {
-              setAuthUser(updatedUser);
-              setMyProfile(authUserToStudentProfile(updatedUser));
+              // B1-T8: chỉ áp dụng khi vẫn đúng tài khoản đang đăng nhập.
+              applyServerUserUpdate(updatedUser);
             }}
             onLogout={handleLogout}
           />

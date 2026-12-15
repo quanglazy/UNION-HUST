@@ -41,8 +41,8 @@ UNION HUST **không phải** ứng dụng hẹn hò và **không phải** cổng
 │   │   └── mockData.ts          # Danh mục HUST (khoa/viện, khóa, môn học, sở thích, thẻ câu hỏi) & dữ liệu mẫu Demo (đã khôi phục & đồng bộ với backend)
 │   ├── types/
 │   │   └── union.ts             # Toàn bộ kiểu dữ liệu TypeScript dùng chung
-│   ├── utils/                   # 10 mô-đun nghiệp vụ thuần + 10 bộ *.test.ts (69 ca kiểm thử)
-│   ├── App.tsx                  # Điều phối route, trạng thái tài khoản thật vs Demo A ↔ B (đã ổn định state updaters & guard chống render loop)
+│   ├── utils/                   # Mô-đun nghiệp vụ thuần + *.test.ts; identity.ts (B1-T8): định danh tài khoản thật = authUser.id
+│   ├── App.tsx                  # Điều phối route, trạng thái tài khoản thật vs Demo A ↔ B (đã ổn định state updaters & guard chống render loop); B1-T8: cách ly state theo authUser.id (switchAccountContext)
 │   ├── index.css                # Tailwind CSS & biến giao diện màu tím UNION HUST
 │   └── main.tsx                 # Điểm khởi chạy React
 ├── server.ts                    # Dev/Prod server chạy Express + Vite middleware

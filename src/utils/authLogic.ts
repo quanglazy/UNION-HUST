@@ -498,7 +498,8 @@ export function mergeDraftWithAuthUser(
 
 export function authUserToStudentProfile(user: AuthUser): StudentProfile {
   return {
-    id: 'me',
+    // B1-T8: hồ sơ của tài khoản thật mang đúng id do Backend cấp (trước đây là id giả 'me').
+    id: user.id,
     name: user.profile.fullName || 'Sinh viên HUST',
     email: user.email,
     year: user.profile.cohort || 'K69',

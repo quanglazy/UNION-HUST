@@ -211,14 +211,16 @@ export function createUserPresence(
 }
 
 export function createInitialStandardRealtimeState(
-  now = Date.now()
+  now = Date.now(),
+  // B1-T8: id người xem thật = authUser.id (mặc định 'me' chỉ là id giữ chỗ khi chưa đăng nhập).
+  viewerId = 'me'
 ): RealtimeChatStoreState {
   // Real user starts Online with "Sẵn sàng trò chuyện 3 phút" OFF by default.
   // Non-demo simulated profiles explicitly remain Offline so we NEVER fake real users being online.
   return {
     presenceByUserId: {
-      me: createUserPresence(
-        'me',
+      [viewerId]: createUserPresence(
+        viewerId,
         { online: true, readyForChat: false, busy: false, isSimulated: false },
         now
       ),

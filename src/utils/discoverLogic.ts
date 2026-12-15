@@ -248,11 +248,13 @@ export function pickRandomChallengePartner(
   profiles: StudentProfile[],
   hiddenOrBlockedIds: string[],
   excludePartnerId?: string | null,
-  randomValue = Math.random()
+  randomValue = Math.random(),
+  // B1-T8: id người xem hiện tại (authUser.id hoặc vai Demo) – không bao giờ tự chọn chính mình.
+  currentUserId = 'me'
 ): StudentProfile | null {
   const excluded = new Set(hiddenOrBlockedIds);
   const eligible = profiles.filter(
-    (p) => p.id !== 'me' && !excluded.has(p.id)
+    (p) => p.id !== 'me' && p.id !== currentUserId && !excluded.has(p.id)
   );
   if (eligible.length === 0) return null;
   if (eligible.length === 1) return eligible[0];
