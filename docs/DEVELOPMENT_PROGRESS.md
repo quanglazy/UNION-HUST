@@ -141,6 +141,14 @@ Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6
 - **Triển khai:** hướng dẫn trong [`DEPLOYMENT.md`](DEPLOYMENT.md). **Chưa** push, deploy hay migrate production.
 - **Hạn chế B4:** chưa thử Safari/Firefox/thiết bị thật, Vercel, PostgreSQL cloud, Resend thật (L12); polling tốn yêu cầu; ảnh bytea tốn dung lượng DB; CSP vẫn Report-Only. File tạm `a-*.png`, `b-*.png`, `accounts*.json` ở thư mục gốc đã nằm trong `.gitignore`, không commit, không xóa.
 
+## 10. Tài khoản demo cho trình diễn (chờ nghiệm thu)
+
+- **Script:** `bun run seed:demo` (`scripts/seed-demo-accounts.ts`, dữ liệu + logic ở `server/demo/demoAccounts.ts`). 10 tài khoản giả lập `@demo.hust.edu.vn` (khớp `HUST_EMAIL_REGEX`, **không sửa** đăng nhập/đăng ký/chính sách xác thực), hồ sơ hoàn chỉnh, hiện trong Khám phá, `email_verified = FALSE`, không gửi email, không bài viết/tin nhắn/bạn bè. Mật khẩu băm bằng `hashPassword`.
+- **An toàn:** chỉ đọc `SEED_DATABASE_URL` (không đọc `DATABASE_URL`); bắt buộc host `*.neon.tech` và database `neondb` (kiểm tra cả `current_database()`); mặc định **dry-run** (transaction chỉ đọc), chỉ ghi khi có `--confirm-production`; một transaction; chỉ INSERT, email đã có ⇒ bỏ qua (idempotent, không sửa tài khoản thật); không in chuỗi kết nối.
+- **Cách chạy:** `SEED_DATABASE_URL=... bun run seed:demo` (dry-run) rồi thêm `-- --confirm-production`. Thông tin đăng nhập ở `DEMO_ACCOUNTS.local.md` (đã trong `.gitignore`; script dùng lại mật khẩu trong file này).
+- **Kiểm thử:** `server/demoSeed.test.ts` (trong `test:db`, chỉ database test): dữ liệu đúng danh mục, lớp bảo vệ database, dry-run không ghi, đủ 10, chạy lại không trùng, tài khoản thật không đổi, `verifyPassword`, đăng nhập API, Khám phá thấy đủ 10.
+- **Hạn chế:** **chưa chạy trên Neon thật** (chưa có `SEED_DATABASE_URL`); chủ dự án tự chạy dry-run rồi `--confirm-production`. Tài khoản demo chưa xác minh email (chức năng xã hội hiện chưa bị khóa theo xác minh).
+
 ## Quy tắc làm việc tiết kiệm token
 
 Đã thêm mục "Tiết kiệm token" và định dạng báo cáo 5 mục vào `CLAUDE.md`. Chỉ thay đổi tài liệu, không đổi mã nguồn nên chưa chạy lại test.
