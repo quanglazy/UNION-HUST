@@ -7,6 +7,8 @@ Mọi route thay đổi dữ liệu (POST/PATCH) đều yêu cầu header `X-Req
 
 Bảo mật Backend (B1-T6): cookie `union_session` là `HttpOnly; Secure; SameSite=Lax`; rate limit theo IP tin cậy (local: địa chỉ socket; Vercel: header do Vercel ghi đè – không tin `X-Forwarded-For` do client gửi); `429` có `Retry-After`; đổi/đặt lại mật khẩu và xác minh email chạy trong transaction; security header bằng `helmet` (CSP bắt buộc cho `/api`, report-only cho trang giao diện). API mới ở B2–B9 phải theo các quy ước này (`docs/API_CONVENTIONS.md` mục 3, 4, 8, 12).
 
+Xác minh email (B1-T7): token xác minh / đặt lại mật khẩu lưu dạng SHA-256, dùng một lần, hạn giữ nguyên (24 giờ / 30 phút); gửi email qua `EmailService` (`server/email.ts`: Resend thật, hoặc hộp thư giả lập `EMAIL_TRANSPORT=dev-outbox` chỉ trên máy phát triển – xem `/api/dev/mail`); liên kết email chỉ từ `APP_URL` (bắt buộc ở production); quên mật khẩu phản hồi không sớm hơn 1 giây và tối đa 3 email / tài khoản / 15 phút. Middleware `requireVerifiedEmail` đã có nhưng **chưa gắn** vào chức năng nào (quyết định B1: không khóa tính năng khi chưa xác minh). Hướng dẫn kiểm thử email trên localhost: `docs/API_CONVENTIONS.md` mục 9.
+
 | Method & Endpoint | Chức năng | Trạng thái |
 |---|---|---|
 | `GET /api/auth/capabilities` | Trả về trạng thái cấu hình email & DB provider (`postgresql`) | Hoạt động thật |
@@ -135,14 +137,15 @@ Bảo mật Backend (B1-T6): cookie `union_session` là `HttpOnly; Secure; SameS
 
 ## 8. Phương án tích hợp Lưu trữ ảnh & Dịch vụ Email
 - **Lưu trữ ảnh**: Dùng Object Storage (Cloudflare R2 / AWS S3 / Supabase Storage) với kiểm tra MIME (`image/png`, `image/jpeg`, `image/webp`) + magic bytes + giới hạn ≤ 5MB phía server; nén/resize tạo ảnh đại diện và thumbnail; trả URL CDN sạch (không lưu base64 lớn trong DB).
-- **Dịch vụ Email**: `server/email.ts` đã hỗ trợ sẵn Resend API qua biến `RESEND_API_KEY` và `EMAIL_FROM`. Chỉ cần cấu hình domain xác thực và biến môi trường khi triển khai production.
+- **Dịch vụ Email**: `server/email.ts` (`EmailService`, B1-T7) gửi qua Resend API (`RESEND_API_KEY`, `EMAIL_FROM`, chờ tối đa 10 giây). Khi triển khai production: xác thực domain gửi trên Resend, đặt `RESEND_API_KEY`, `EMAIL_FROM` và `APP_URL` (bắt buộc, `https://`). Máy phát triển: `EMAIL_TRANSPORT="dev-outbox"` + `/api/dev/mail` (không gửi email thật). Gửi email trong request (không gửi nền); nếu cần chống triệt để đoán email qua thời gian phản hồi khi Resend chậm (R1′), dùng hàng đợi email bền vững ở giai đoạn sau.
 
 ## 9. Biến môi trường dự kiến (không chứa bí mật)
 Tham chiếu `.env.example`:
-- `APP_URL` — URL public của website (dùng tạo link xác minh email & đặt lại mật khẩu).
+- `APP_URL` — URL gốc public của website (dùng tạo link xác minh email & đặt lại mật khẩu). **Bắt buộc ở production** (`https://`) từ B1-T7.
 - `DATABASE_URL` — Chuỗi kết nối PostgreSQL, **bắt buộc** (từ B1-T3 không còn SQLite; cục bộ dùng PostgreSQL Docker, xem `.env.example`).
 - `RESEND_API_KEY` — API key gửi email xác minh & quên mật khẩu (tùy chọn).
 - `EMAIL_FROM` — Địa chỉ người gửi đã xác minh trên Resend.
+- `EMAIL_TRANSPORT` — để trống, hoặc `dev-outbox` (chỉ máy phát triển: hộp thư giả lập `/api/dev/mail`; production/Vercel luôn bỏ qua).
 - `STORAGE_BUCKET`, `STORAGE_REGION`, `STORAGE_ENDPOINT`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY`, `STORAGE_PUBLIC_BASE_URL` — Dự kiến cho Object Storage lưu ảnh hồ sơ/thư viện.
 - `REDIS_URL` *(tùy chọn)* — Dự kiến cho WebSocket presence & rate limit đa instance.
 

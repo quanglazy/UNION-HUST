@@ -1,6 +1,6 @@
 # Hợp đồng API hiện tại – UNION HUST
 
-> Phạm vi: B1-T4, cập nhật B1-T5 và B1-T6 (Backend Security Hardening). Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
+> Phạm vi: B1-T4, cập nhật B1-T5, B1-T6 (Backend Security Hardening) và B1-T7 (Email Verification Foundation). Mô tả **đúng hành vi hiện có** của Backend (lắp ráp ở `server/createApp.ts`, route trong `server/routes/`) mà Frontend (`src/utils/authApi.ts`) đang dùng.
 > Được kiểm chứng tự động bởi `server/api.contract.test.ts` (qua `createApp`) và `server/server.integration.test.ts` (qua `server.ts` dev/production và `api/index.ts` của Vercel), chạy trong `bun run test:db`.
 > Quy ước chung (CSRF, định dạng lỗi, cookie, mã trạng thái): xem `docs/API_CONVENTIONS.md`.
 > Mục 4 liệt kê **lỗi đã biết** – đó là hành vi hiện tại nhưng **không phải hợp đồng** cần duy trì.
@@ -84,7 +84,7 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 **Route không tồn tại:** mọi method tới `/api` hoặc `/api/...` không khớp route nào (kể cả sai method trên đường dẫn có thật, ví dụ `GET /api/auth/login`; riêng `OPTIONS` trên đường dẫn có thật vẫn được Express tự trả `200` kèm header `Allow` như trước) → `404 { "error": "Không tìm thấy API được yêu cầu." }` JSON *(B1-T5)*. Áp dụng như nhau ở `createApp`, server cục bộ (`bun run dev`), `server.ts` production và Vercel; không bao giờ trả trang giao diện. Không cần header chống CSRF.
 
 ### 3.1. `GET /api/auth/capabilities`
-- `200 { emailServiceConfigured: boolean, databaseProvider: "postgresql" }`. `emailServiceConfigured` = có `RESEND_API_KEY`.
+- `200 { emailServiceConfigured: boolean, databaseProvider: "postgresql" }`. `emailServiceConfigured` = có `RESEND_API_KEY`, **hoặc** *(B1-T7)* hộp thư giả lập cho developer đang bật (`EMAIL_TRANSPORT=dev-outbox`, chỉ `server.ts` trên máy phát triển – xem `docs/API_CONVENTIONS.md` mục 9). Trên production/staging/Vercel giá trị này **chỉ** phản ánh `RESEND_API_KEY` như trước.
 
 ### 3.2. `GET /api/auth/me`
 - Không có/sai/hết hạn cookie → `200 { authenticated: false, user: null, emailServiceConfigured, databaseProvider }` (**không** trả 401).
@@ -100,6 +100,7 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 - Mật khẩu: 8–128 ký tự, có chữ hoa, chữ thường, chữ số.
 - Lỗi: `400 field=email` · `400 field=password` · `400 field=confirmPassword` · `409 field=email` (đã đăng ký, kể cả khi đăng ký đồng thời) · `429`.
 - Có `RESEND_API_KEY`: tạo token xác minh (24 giờ) và gửi email; gửi lỗi vẫn `201` với `verificationEmailSent: false`. Không có: không gửi, `verificationEmailSent: false`. **Không** chặn tính năng nào khi chưa xác minh.
+- *(B1-T7)* Token: 32 byte ngẫu nhiên (64 ký tự hex) chỉ nằm trong liên kết email; database chỉ lưu SHA-256 (`auth_tokens.token_hash`). Liên kết: `<URL gốc tin cậy>/verify-email?token=…` – URL gốc lấy từ `APP_URL` (bắt buộc ở production), không bao giờ từ `Host`/`X-Forwarded-Host` tùy ý do client gửi (`docs/API_CONVENTIONS.md` mục 9).
 
 ### 3.4. `POST /api/auth/login`
 - Body: `{ email, password }`.
@@ -121,8 +122,10 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 
 ### 3.7. `POST /api/auth/forgot-password`
 - Body: `{ email }`. Thứ tự: rate limit → email → dịch vụ email.
-- `200 { ok: true, message }` – **giống hệt nhau** dù email có đăng ký hay không; chỉ email đã đăng ký nhận thư (token 30 phút, dùng 1 lần; yêu cầu mới vô hiệu hóa token cũ chưa dùng).
+- `200 { ok: true, message }` – **giống hệt nhau** dù email có đăng ký hay không; chỉ email đã đăng ký nhận thư (token 30 phút, dùng 1 lần; yêu cầu mới vô hiệu hóa token cũ chưa dùng). Email chưa đăng ký: không tạo token, không gửi thư.
 - Lỗi: `400 field=email` · `503 { error, emailServiceConfigured: false }` (chưa cấu hình email – không giả lập thành công) · `429`.
+- *(B1-T7, R1)* Phản hồi `200` **không sớm hơn 1000ms** kể từ khi nhận request, dù email đã đăng ký (tạo token + gửi thư) hay chưa – che chênh lệch thời gian khi nhà cung cấp email phản hồi trong 1 giây. Thư được gửi **xong** rồi mới phản hồi (không gửi nền). Lỗi 400/429/503 không chờ (không phụ thuộc email có tồn tại).
+- *(B1-T7)* Ngoài giới hạn 5 yêu cầu / IP / 15 phút: tối đa **3 email đặt lại mật khẩu / tài khoản / 15 phút**. Vượt giới hạn: phản hồi **vẫn giống hệt** `200` (không `429`, không `Retry-After` – không để lộ tài khoản tồn tại), không tạo token mới, không gửi thư; liên kết đã gửi trước đó vẫn dùng được.
 
 ### 3.8. `POST /api/auth/reset-password`
 - Body: `{ token, newPassword, confirmNewPassword }`. Thứ tự: token (≥ 32 ký tự) → độ mạnh → xác nhận → dùng token.
@@ -139,7 +142,14 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 ### 3.10. `POST /api/auth/verify-email/resend`
 - Thứ tự: đăng nhập → đã xác minh → dịch vụ email → rate limit → gửi.
 - `200 { ok: true, message }` (gửi liên kết mới, liên kết cũ hết hiệu lực) · đã xác minh → `200 { ok: true, message }` không gửi thư.
-- Lỗi: `401` · `503 { error, emailServiceConfigured: false }` · `429` · `502` (nhà cung cấp email lỗi).
+- Lỗi: `401` · `503 { error, emailServiceConfigured: false }` · `429` · `502` (nhà cung cấp email lỗi, quá thời gian chờ 10 giây, hoặc lỗi kết nối).
+- *(B1-T7)* Hủy token cũ + tạo token mới trong **một transaction** (khóa dòng `users`): lỗi database ⇒ `500`, token cũ **vẫn dùng được**, không gửi thư. Nhiều yêu cầu đồng thời: luôn còn đúng **một** token chưa dùng (token của yêu cầu ghi sau cùng). Lưu ý: `502` xảy ra **sau** khi token mới đã thay token cũ (hành vi có từ trước, giữ nguyên) – liên kết cũ không còn dùng được.
+- *(B1-T7)* Frontend xử lý `401` của endpoint này như mọi endpoint cần đăng nhập: phát sự kiện hết phiên và đưa về `/login` (sửa D2).
+
+### 3.10a. `GET /api/dev/mail` *(B1-T7 – CHỈ cho developer, KHÔNG phải API của sản phẩm)*
+- Hộp thư giả lập: trả các email mà server **không gửi ra ngoài** khi `EMAIL_TRANSPORT=dev-outbox`. Frontend không dùng.
+- Chỉ hoạt động khi **đủ** cả: `server.ts` không ở production (`createApp({ allowDevOutbox: true })`), `EMAIL_TRANSPORT=dev-outbox`, môi trường development/test, không có `NODE_ENV=production`/`VERCEL`/`VERCEL_ENV`, kết nối TCP từ chính máy (127.0.0.0/8, `::1`) **và** header `Host` là `localhost`/`127.0.0.1`/`[::1]`. Thiếu một điều kiện ⇒ `404 { error }` giống route không tồn tại. `api/index.ts` (Vercel) không bao giờ có route này.
+- `200 { transport: "dev-outbox", messages: [{ id, to, subject, text, links: string[], createdAt }] }` (mới nhất trước; tối đa 50 thư, giữ trong bộ nhớ tối đa 24 giờ hoặc tới khi tắt server). Query `?to=<email>` để lọc. Trình duyệt (`Accept: text/html`) nhận trang HTML có liên kết bấm được. `Cache-Control: no-store`.
 
 ### 3.11. `GET /api/account/:userId`
 - `200 { user: PublicAccount }` · `401` · `403`.
@@ -198,16 +208,25 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 | S2 *(phát hiện ở T6)* | Kiểm tra Origin so với `X-Forwarded-Host` do client gửi ⇒ client gửi kèm header đó thì Origin lạ được chấp nhận | Local chỉ so với `Host`; có Origin mà không xác định được host ⇒ `403`; `Sec-Fetch-Site: cross-site` ⇒ `403` | test thường |
 | S3 *(phát hiện ở T6)* | Đoạn đường dẫn chứa token/email (client gọi sai) được ghi nguyên văn vào log | Đoạn ≥ 32 ký tự hoặc có `@`/`%40` ⇒ `[redacted]` | test thường |
 
+**Đã xử lý ở B1-T7:**
+
+| # | Trước T7 | Sau T7 | Kiểm thử |
+|---|---|---|---|
+| D2 | Frontend so khớp tiền tố: `/api/auth/verify-email/resend` (cần đăng nhập) bị coi là route công khai `/api/auth/verify-email` ⇒ `401` của "gửi lại email xác minh" không phát sự kiện hết phiên | So khớp **chính xác** đường dẫn (`isPublicAuthEndpoint` trong `src/utils/authApi.ts`) ⇒ hết phiên khi bấm "Gửi lại email xác minh" đưa về `/login` với thông báo hết phiên như các chức năng khác | `src/utils/authApi.test.ts` + kiểm thử trình duyệt |
+| R1 | Quên mật khẩu: email đã đăng ký chậm hơn đúng bằng thời gian tạo token + gửi thư (đo với nhà cung cấp mô phỏng trễ 150ms / 400ms: chênh trung vị 162,5ms / 410,5ms) | Phản hồi không sớm hơn 1000ms cho cả hai trường hợp (chênh trung vị 1,0ms / 1,7ms) | test so sánh trung vị + đối chứng không có mốc + đo lặp lại 20 lần mỗi mức trễ |
+| S4 *(phát hiện ở T7)* | Không có `APP_URL` (local/tự host): liên kết email dựng từ header `Host` do client gửi ⇒ `Host: evil.example.com` vẫn đầu độc được liên kết (S1 chỉ chặn `X-Forwarded-Host`) | Liên kết chỉ từ `APP_URL`; local không có `APP_URL`: chỉ nhận `Host` loopback, ngược lại `http://localhost:<cổng>`; production **bắt buộc** `APP_URL` (server từ chối khởi động nếu thiếu, hoặc là `http://` không phải localhost) | test thường + kiểm thử qua `server.ts` |
+| S5 *(phát hiện ở T7)* | Quên mật khẩu chỉ giới hạn theo IP ⇒ đổi IP (ví dụ dải IPv6) là gửi được không giới hạn email tới hộp thư một sinh viên | Tối đa 3 email / tài khoản / 15 phút (phản hồi giữ nguyên) | test thường |
+
 **Còn tồn tại:**
 
 | # | Hiện tượng | Ảnh hưởng | Xử lý |
 |---|---|---|---|
 | D1 | `PATCH /api/profile` kiểm tra khác onboarding (mục 3.14), lỗi không có `field` | Không nhất quán; Frontend đã tự kiểm tra trước khi gửi nên chưa gây lỗi | **Giữ nguyên** (quyết định ở T5) |
-| D2 | Frontend: tiền tố `/api/auth/verify-email` trong danh sách endpoint công khai cũng khớp `/api/auth/verify-email/resend` ⇒ 401 từ resend không phát sự kiện hết phiên | Hết phiên khi bấm "gửi lại" không tự đưa về `/login` (vẫn hiện thông báo lỗi) | Xem xét ở **T7** (chưa sửa Frontend) |
 | D3 | `databaseProvider` trong `/me` và `/capabilities` là thông tin nội bộ, giao diện không dùng; Frontend vẫn khai báo `'sqlite'` và mặc định `'sqlite'` | Không ảnh hưởng hiển thị | **Giữ nguyên** trong hợp đồng (quyết định ở T5) |
 | D4 | `GET /api/auth/capabilities`, `GET /api/account/:userId`, `POST /api/challenge/invite`, các biến thể `/:userId` – Frontend không dùng | Bề mặt API thừa | **Giữ nguyên**, không xóa endpoint (quyết định ở T5) |
 | D6 | Cookie luôn `Secure` | Truy cập bằng HTTP qua địa chỉ không phải `localhost` (ví dụ IP mạng LAN) thì trình duyệt không lưu cookie ⇒ không đăng nhập được | **Giữ nguyên** (quyết định ở T6: không nới lỏng bảo mật cookie) |
-| R1 | `POST /api/auth/forgot-password` (khi đã cấu hình email): email đã đăng ký mất thêm thời gian tạo token + gửi thư | Có thể đoán email đã đăng ký qua thời gian phản hồi (nội dung phản hồi vẫn giống hệt) | Chưa xử lý (cần đổi cách gửi thư – chờ quyết định). `register` trả `409` cho email đã đăng ký là hành vi có chủ đích |
+| R1′ *(còn lại sau T7)* | `POST /api/auth/forgot-password`: nhà cung cấp email phản hồi **chậm hơn 1 giây** (đo mô phỏng 1500ms: đã đăng ký ~1523ms, chưa đăng ký ~1013ms) | Vẫn có thể đoán email đã đăng ký khi Resend chậm bất thường | Ghi nhận. Phương án trước production: hàng đợi email bền vững (bảng `email_outbox` + cron/worker) – ngoài phạm vi B1 (không dùng gửi nền không bảo đảm hoàn thành trên Vercel). `register` trả `409` cho email đã đăng ký là hành vi có chủ đích |
+| F1 *(phát hiện ở T7, Frontend, có từ trước)* | Trang `/verify-email?token=…` gọi `POST /api/auth/verify-email` **nhiều lần** với cùng token (useEffect chạy lại khi `App` render lại – hàm `onEmailVerified` được tạo mới mỗi lần; React StrictMode ở dev còn chạy thêm). Lần đầu `200` (email **đã** được xác minh trong database), các lần sau `400` ⇒ trang hiển thị "Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng." | Người dùng thấy báo lỗi dù xác minh thành công (tải lại trang Cài đặt mới thấy "Đã xác minh email") | **Chưa sửa** (ngoài phạm vi D2; quy định T7 chỉ cho phép sửa D2 phía Frontend) – chờ quyết định trước T8 |
 | R2 | CSP của **trang giao diện** đang ở chế độ **report-only** | Chưa chặn tài nguyên ngoài danh sách (chỉ báo trên console) | Chờ quyết định bật bắt buộc (đã kiểm thử: 0 vi phạm trên bản build thật) |
 | R3 | Trên Vercel, trang giao diện do CDN của Vercel phục vụ (không qua Express) | Security header/CSP của trang giao diện chưa áp dụng trên Vercel (API thì có) | Cần thêm `headers` trong `vercel.json` – chưa làm (chưa thay đổi production) |
 | R4 | Rate limit theo từng địa chỉ IPv6 đầy đủ | Kẻ tấn công có cả dải IPv6 (/64) có thể xoay địa chỉ | Ghi nhận (đổi chính sách rate limit – ngoài phạm vi T6) |
@@ -225,3 +244,17 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 | CSRF | – | thêm `403` cho `Sec-Fetch-Site: cross-site` và cho Origin khi không xác định được host; local không tin `X-Forwarded-Host` | Không (Frontend gửi cùng nguồn) |
 | Đổi mật khẩu đồng thời | mọi yêu cầu `200`, mật khẩu cuối là của yêu cầu ghi sau cùng | đúng một `200`; còn lại `400 field=currentPassword` hoặc `401` như khi gửi tuần tự | Không |
 | Đăng xuất | hủy phiên của cookie hợp lệ | hủy phiên của mọi cookie `union_session` gửi lên | Không |
+
+## 6. Thay đổi hợp đồng ở B1-T7
+
+| Thay đổi | Trước | Sau | Ảnh hưởng Frontend |
+|---|---|---|---|
+| Thời gian phản hồi `POST /api/auth/forgot-password` (`200`) | ngay sau khi gửi thư (hoặc ngay lập tức nếu email chưa đăng ký) | không sớm hơn 1000ms | Không (nút đã có trạng thái đang gửi) |
+| Quên mật khẩu nhiều lần cho cùng tài khoản | mỗi yêu cầu (trong giới hạn IP) gửi một thư, hủy liên kết trước | tối đa 3 thư / tài khoản / 15 phút; yêu cầu thứ 4+ vẫn `200` giống hệt nhưng không gửi thư, liên kết thứ 3 vẫn dùng được | Không |
+| Liên kết trong email (local, không có `APP_URL`) | `http://<Host của request>` | `Host` loopback giữ nguyên; `Host` khác ⇒ `http://localhost:<cổng>` | Không |
+| Khởi động production | thiếu `APP_URL` chỉ cảnh báo | thiếu `APP_URL`, hoặc `APP_URL` `http://` không phải localhost ⇒ `server.ts` thoát; `api/index.ts` trả `503` (chi tiết chỉ ở log). `APP_URL` ở **mọi** môi trường phải là URL gốc (không đường dẫn con/query/fragment/thông tin đăng nhập) | Không |
+| `502` của "gửi lại email xác minh" | chỉ khi Resend trả lỗi hoặc lỗi kết nối | thêm khi Resend không phản hồi trong 10 giây (trước đây có thể treo tới khi nền tảng ngắt) | Không |
+| `emailServiceConfigured` / `GET /api/dev/mail` | – | chỉ trên máy phát triển khi bật `EMAIL_TRANSPORT=dev-outbox` (mục 3.1, 3.10a); production/Vercel không đổi | Không |
+| Frontend D2 | `401` từ `/api/auth/verify-email/resend` không phát sự kiện hết phiên | phát sự kiện hết phiên như mọi route cần đăng nhập | Đã sửa logic (không đổi giao diện) |
+
+Không đổi: đường dẫn, method, body request/response, thông báo lỗi, mã trạng thái của mọi endpoint sản phẩm; thời hạn token (xác minh 24 giờ, đặt lại 30 phút) và phiên (7 ngày); regex email HUST; người dùng chưa xác minh email vẫn dùng mọi chức năng (`requireVerifiedEmail` đã có nhưng **chưa gắn** vào route nào – `docs/API_CONVENTIONS.md` mục 9).

@@ -18,6 +18,7 @@
  */
 import net from 'node:net';
 import type { Express, Request } from 'express';
+import { isLoopbackHostname, parseAppUrlValue } from '../config/env.ts';
 
 export type ClientIpSource = 'socket' | 'vercel';
 
@@ -89,15 +90,36 @@ export function getRequestHost(req: Request): string {
   return firstHeaderValue(req.headers.host);
 }
 
+/**
+ * URL gốc dùng trong liên kết email (xác minh email, đặt lại mật khẩu) – B1-T7, chỉ từ nguồn tin cậy:
+ *   1. APP_URL hợp lệ (bắt buộc ở production – server/config/env.ts từ chối khởi động nếu thiếu).
+ *   2. Chế độ 'vercel' (staging/preview không đặt APP_URL): host + proto do Vercel đặt.
+ *   3. Chế độ 'socket' (máy phát triển không đặt APP_URL): header Host do CLIENT gửi nên chỉ được dùng
+ *      khi là tên loopback (localhost / 127.0.0.1 / [::1]); ngược lại dùng http://localhost:<cổng server>
+ *      – không bao giờ để một request với Host tùy ý (ví dụ evil.example.com) quyết định liên kết
+ *      được gửi vào hộp thư của người khác.
+ */
 export function getBaseAppUrl(req: Request): string {
-  const envUrl = process.env.APP_URL?.trim();
-  if (envUrl && /^https?:\/\//i.test(envUrl)) {
-    return envUrl.replace(/\/+$/, '');
+  const configured = parseAppUrlValue(process.env.APP_URL);
+  if (configured) return configured;
+  if (clientIpSourceOf(req) === 'vercel') {
+    const proto = firstHeaderValue(req.headers['x-forwarded-proto']) || req.protocol || 'https';
+    const host = getRequestHost(req);
+    if (host) return `${proto}://${host}`;
   }
-  const proto =
-    (clientIpSourceOf(req) === 'vercel' ? firstHeaderValue(req.headers['x-forwarded-proto']) : '') ||
-    req.protocol ||
-    'http';
-  const host = getRequestHost(req) || 'localhost:3000';
-  return `${proto}://${host}`;
+  const host = getRequestHost(req);
+  if (host && /^[a-z0-9.:[\]-]+$/i.test(host) && isLoopbackHostname(hostnameOf(host))) {
+    return `${req.protocol || 'http'}://${host}`;
+  }
+  const port = req.socket?.localPort;
+  return `http://localhost${port ? `:${port}` : ''}`;
+}
+
+/** Tên máy trong một giá trị Host ("localhost:3000" → "localhost", "[::1]:3000" → "[::1]"). */
+function hostnameOf(host: string): string {
+  try {
+    return new URL(`http://${host}`).hostname;
+  } catch {
+    return '';
+  }
 }

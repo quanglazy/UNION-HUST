@@ -41,6 +41,9 @@ Chế độ **Demo A ↔ B** cho phép 1 người kiểm thử toàn bộ tươn
 | AUTH-08 | Điều hướng Back / Forward của trình duyệt | Chuyển qua lại giữa các trang giữ đúng state, không vỡ màn hình | Kiểm chứng trên Playwright (Đợt 10) | **PASS** |
 | AUTH-09 | Đổi mật khẩu (`POST /api/auth/change-password`) & Cập nhật quyền riêng tư (`PATCH /api/account/privacy`) | API thật xử lý, xác thực CSRF header và trả kết quả hợp lệ | Kiểm chứng trong `server/auth.test.ts` & Playwright (Đợt 10) | **PASS** |
 | AUTH-10 | Gửi email xác thực & quên mật khẩu qua SMTP/Resend thật | Người dùng nhận được email chứa link/token thật | API trả về mã hợp lệ trong `server/auth.test.ts`; chưa gửi email thật do chưa cấu hình `RESEND_API_KEY` / `EMAIL_FROM` | **NOT TESTED** |
+| AUTH-11 *(B1-T7)* | Xác minh email, gửi lại, quên & đặt lại mật khẩu trên localhost bằng hộp thư giả lập (`EMAIL_TRANSPORT=dev-outbox`, `/api/dev/mail`) | Liên kết dùng được một lần; liên kết cũ / sai / hết hạn bị từ chối; đặt lại mật khẩu hủy mọi phiên, đăng nhập lại bằng mật khẩu mới | `server/api.contract.test.ts`, `server/server.integration.test.ts` (server.ts dev thật) & trình duyệt (Chrome headless, database kiểm thử) | **PASS** (backend) – trang `/verify-email` hiển thị sai thông báo, xem F1 |
+| AUTH-12 *(B1-T7, D2)* | Phiên hết hạn khi bấm "Gửi lại email xác minh" | Về `/login` với thông báo "Phiên đăng nhập của bạn đã hết hạn…" | `src/utils/authApi.test.ts` & trình duyệt | **PASS** |
+| AUTH-13 *(B1-T7, F1 – lỗi Frontend có từ trước, chưa sửa)* | Mở liên kết xác minh email hợp lệ | Trang báo "Xác minh địa chỉ email thành công!" | Trình duyệt (dev và bản build production): trang gửi 3–4 yêu cầu cùng token, lần đầu `200` (database đã xác minh), các lần sau `400` ⇒ trang hiển thị "Liên kết … đã được sử dụng." | **FAIL (đã ghi nhận, chờ quyết định)** |
 
 ### B. Tách biệt Tài khoản Thật và Demo A ↔ B (Đợt 10)
 

@@ -126,6 +126,8 @@ Cùng tên bảng, tên cột và ý nghĩa. Khác biệt kiểu: cột cờ (`e
 
 **Transaction (B1-T6, K6):** đổi mật khẩu, đặt lại mật khẩu, xác minh email chạy trong một transaction; khóa dòng `users` (`SELECT … FOR UPDATE`) trước rồi mới tới `auth_tokens`/`sessions` (cùng thứ tự với việc tạo token mới) để tránh deadlock.
 
+**Token email (B1-T7, không đổi schema):** `auth_tokens` chỉ lưu `token_hash` = SHA-256 của token 32 byte; `purpose` = `email_verification` (hạn 24 giờ) hoặc `password_reset` (hạn 30 phút); `used_at` đánh dấu đã dùng. Tạo token mới xóa token **chưa dùng** cùng mục đích của tài khoản trong cùng transaction ⇒ mỗi tài khoản luôn có tối đa một token chưa dùng cho mỗi mục đích. Khóa rate limit mới trong `auth_rate_limits`: `forgot-account:<userId>` (3 email đặt lại mật khẩu / tài khoản / 15 phút).
+
 ### 4.2. Baseline và schema cũ
 
 Migration baseline xử lý 3 trường hợp:
@@ -162,7 +164,7 @@ Chạy bằng `bun run <lệnh>` (hoặc `npm run <lệnh>`). Tham số thêm đ
 | `db:migrate:down -- --target=test` | Lùi 1 migration trên database kiểm thử. Thêm `--count=N` hoặc `--all`. |
 | `db:migrate:create -- <ten-migration>` | Tạo file migration mới từ mẫu (không kết nối database). |
 | `test` | Chạy `test:unit` rồi `test:db`. |
-| `test:unit` | Kiểm thử đơn vị (không cần database). |
+| `test:unit` | Kiểm thử đơn vị (không cần database): `src/utils/*.test.ts`, `server/config/*.test.ts`, `server/email.test.ts`, `server/middleware/*.test.ts`. |
 | `test:db` | Kiểm thử migration, runtime PostgreSQL, E2E xác thực, API contract và kiểm thử qua server thật (`server.ts` dev/production, `api/index.ts`) (cần `db:up`). Chạy **tuần tự** (`--test-concurrency=1`). **Xóa sạch database kiểm thử.** Phần production với bản build thật chỉ chạy khi đã có `dist/` (`bun run build` trước), nếu không sẽ được bỏ qua (skip). |
 
 Tùy chọn: `--target=dev|test`, `--count=N`, `--all`, `--allow-remote --confirm-database=<tên>`, `--allow-destructive`.

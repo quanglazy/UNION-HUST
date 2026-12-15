@@ -13,7 +13,7 @@ UNION HUST **không phải** ứng dụng hẹn hò và **không phải** cổng
 
 ## 3. Công nghệ hiện tại
 - **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide React Icons.
-- **Backend hiện có (xác thực & hồ sơ thật)**: Express 4 (`server.ts`, `server/createApp.ts`, route trong `server/routes/`), **chỉ PostgreSQL** (`pg`, bắt buộc `DATABASE_URL`, schema do migration quản lý – từ B1-T3 không còn SQLite), xác thực phiên qua cookie `HttpOnly; Secure; SameSite=Lax` + mật khẩu băm `scrypt` + bảo vệ CSRF header `X-Requested-With: XMLHttpRequest` + kiểm tra Origin; security header bằng `helmet`; rate limit theo IP tin cậy (B1-T6).
+- **Backend hiện có (xác thực & hồ sơ thật)**: Express 4 (`server.ts`, `server/createApp.ts`, route trong `server/routes/`), **chỉ PostgreSQL** (`pg`, bắt buộc `DATABASE_URL`, schema do migration quản lý – từ B1-T3 không còn SQLite), xác thực phiên qua cookie `HttpOnly; Secure; SameSite=Lax` + mật khẩu băm `scrypt` + bảo vệ CSRF header `X-Requested-With: XMLHttpRequest` + kiểm tra Origin; security header bằng `helmet`; rate limit theo IP tin cậy (B1-T6); xác minh email + quên mật khẩu với token một lần, liên kết từ `APP_URL`, hộp thư giả lập cho máy phát triển (B1-T7).
 - **Lưu trữ cục bộ tạm thời ở Frontend**:
   - `localStorage`: Chế độ thử nghiệm Demo A ↔ B (`union_hust_demo_friendship_v1`, gồm trạng thái kết bạn, presence, phòng/quyết định 3 phút, tin nhắn, bảng tin và thông báo Demo), bản nháp Onboarding (`union_hust_onboarding_draft_<userId>`), trạng thái đóng banner hướng dẫn đầu tiên (`union-hust:quickstart-dismissed:<userId>`), tùy chọn hiển thị thư viện ảnh công khai (`union_hust_gallery_privacy_v1`).
   - `IndexedDB`: Thư viện tối đa 8 ảnh phụ & ảnh đại diện tải lên cục bộ (`src/utils/profileGalleryStorage.ts`).

@@ -10,7 +10,12 @@ import dotenv from 'dotenv';
  * - Từ B1-T3 ứng dụng chỉ dùng PostgreSQL: thiếu DATABASE_URL thì server/db.ts báo lỗi khi khởi tạo
  *   (ở đây không coi là lỗi – production chỉ cảnh báo – để công cụ db:* vẫn chạy được).
  * - Lỗi (error) chỉ phát sinh khi một biến được đặt nhưng SAI định dạng.
- *   Thiếu sót cấu hình ở production chỉ là cảnh báo (warning) để không chặn deploy hiện tại.
+ *   Thiếu sót cấu hình ở production chỉ là cảnh báo (warning) để không chặn deploy hiện tại,
+ *   NGOẠI TRỪ APP_URL khi KHỞI ĐỘNG ỨNG DỤNG (B1-T7, assertAppStartupEnv – server.ts, api/index.ts):
+ *   production bắt buộc có APP_URL hợp lệ vì liên kết xác minh email và đặt lại mật khẩu chỉ được dựng
+ *   từ địa chỉ đáng tin cậy. Công cụ db:* không gửi email nên không cần APP_URL.
+ * - EMAIL_TRANSPORT (B1-T7): "" | "resend" | "dev-outbox". "dev-outbox" chỉ dành cho máy phát triển
+ *   (xem server/email.ts); ở staging/production bị bỏ qua và chỉ cảnh báo.
  */
 
 export type AppEnvironment = 'development' | 'test' | 'staging' | 'production';
@@ -35,6 +40,8 @@ export interface ServerEnv {
   databaseSslCaFile: string | null;
   resendApiKey: string | null;
   emailFrom: string | null;
+  /** B1-T7: cách gửi email đã chọn ("" = tự động). */
+  emailTransport: EmailTransportSetting;
 }
 
 export interface ParsedServerEnv {
@@ -55,6 +62,10 @@ export class EnvConfigError extends Error {
 }
 
 type RawEnv = Record<string, string | undefined>;
+
+/** Cách gửi email do người cấu hình chọn (B1-T7). "" = tự động (Resend nếu có RESEND_API_KEY). */
+export type EmailTransportSetting = '' | 'resend' | 'dev-outbox';
+const EMAIL_TRANSPORT_SETTINGS: readonly string[] = ['resend', 'dev-outbox'];
 
 function read(raw: RawEnv, key: string): string | null {
   const value = raw[key];
@@ -83,6 +94,39 @@ function resolveAppEnv(raw: RawEnv, problems: string[]): AppEnvironment {
   return 'development';
 }
 
+/** Môi trường ứng dụng, không ném lỗi (APP_ENV sai ⇒ suy ra như khi để trống). Dùng lúc chạy. */
+export function resolveAppEnvironment(raw: RawEnv = process.env): AppEnvironment {
+  return resolveAppEnv(raw, []);
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+/** Tên máy loopback (localhost, 127.0.0.1, ::1) – chỉ trỏ về chính máy đang chạy. */
+export function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
+}
+
+/**
+ * APP_URL hợp lệ (B1-T7): http(s)://host[:port], có thể có "/" cuối; không chứa thông tin đăng nhập,
+ * đường dẫn con, query hay fragment (liên kết email = APP_URL + "/verify-email?token=…").
+ * Trả về origin chuẩn hóa (không có "/" cuối) hoặc null nếu không hợp lệ.
+ */
+export function parseAppUrlValue(value: string | undefined | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.username || url.password || url.search || url.hash) return null;
+    if (url.pathname !== '/' && url.pathname !== '') return null;
+    if (!/^https?:\/\/[^/?#]+\/?$/i.test(trimmed)) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
 function parsePort(raw: RawEnv, problems: string[]): number {
   const value = read(raw, 'PORT');
   if (!value) return 3000;
@@ -94,23 +138,26 @@ function parsePort(raw: RawEnv, problems: string[]): number {
   return port;
 }
 
-function parseHttpUrl(
-  raw: RawEnv,
-  key: string,
-  problems: string[]
-): string | null {
-  const value = read(raw, key);
+function parseAppUrl(raw: RawEnv, problems: string[]): string | null {
+  const value = read(raw, 'APP_URL');
   if (!value) return null;
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new Error('protocol');
-    }
-    return value.replace(/\/+$/, '');
-  } catch {
-    problems.push(`${key} phải là URL bắt đầu bằng http:// hoặc https:// (hiện tại: "${value}").`);
-    return null;
+  const origin = parseAppUrlValue(value);
+  if (!origin) {
+    problems.push(
+      `APP_URL phải là URL gốc dạng http(s)://tên-miền[:cổng], không có đường dẫn con, query, fragment hay thông tin đăng nhập (hiện tại: "${value}").`
+    );
   }
+  return origin;
+}
+
+function parseEmailTransport(raw: RawEnv, problems: string[]): EmailTransportSetting {
+  const value = read(raw, 'EMAIL_TRANSPORT');
+  if (!value) return '';
+  if (EMAIL_TRANSPORT_SETTINGS.includes(value)) return value as EmailTransportSetting;
+  problems.push(
+    `EMAIL_TRANSPORT="${value}" không hợp lệ. Để trống, hoặc chọn: ${EMAIL_TRANSPORT_SETTINGS.join(', ')}.`
+  );
+  return '';
 }
 
 function parsePostgresUrl(
@@ -146,7 +193,7 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
   const appEnv = resolveAppEnv(raw, problems);
   const isProduction = appEnv === 'production';
   const port = parsePort(raw, problems);
-  const appUrl = parseHttpUrl(raw, 'APP_URL', problems);
+  const appUrl = parseAppUrl(raw, problems);
   const database = parsePostgresUrl(raw, 'DATABASE_URL', problems);
   const testDatabase = parsePostgresUrl(raw, 'TEST_DATABASE_URL', problems);
   const sqliteDbPath = read(raw, 'SQLITE_DB_PATH');
@@ -154,6 +201,7 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
   const databaseSslCaFile = read(raw, 'DATABASE_SSL_CA_FILE');
   const resendApiKey = read(raw, 'RESEND_API_KEY');
   const emailFrom = read(raw, 'EMAIL_FROM');
+  const emailTransport = parseEmailTransport(raw, problems);
 
   if (testDatabase) {
     if (!testDatabase.databaseName.endsWith('_test')) {
@@ -192,16 +240,26 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
         'Production chưa cấu hình DATABASE_URL (PostgreSQL): ứng dụng sẽ không khởi động được.'
       );
     }
-    if (!appUrl) {
+    // B1-T7: thiếu APP_URL ⇒ server ứng dụng từ chối khởi động (assertAppStartupEnv); ở đây chỉ cảnh báo
+    // để công cụ db:* vẫn chạy.
+    if (!read(raw, 'APP_URL')) {
       warnings.push(
-        'Production chưa cấu hình APP_URL: liên kết trong email sẽ dựng từ header Host của request.'
+        'Production chưa cấu hình APP_URL: server ứng dụng sẽ từ chối khởi động (bắt buộc từ B1-T7).'
       );
+    } else if (appUrl && appUrl.startsWith('http:') && !isLoopbackHostname(new URL(appUrl).hostname)) {
+      problems.push(`APP_URL trên production phải dùng https:// (hiện tại: "${appUrl}").`);
     }
     if (!resendApiKey) {
       warnings.push(
         'Production chưa cấu hình RESEND_API_KEY: chưa thể gửi email xác minh và đặt lại mật khẩu.'
       );
     }
+  }
+
+  if (emailTransport === 'dev-outbox' && (appEnv === 'staging' || appEnv === 'production')) {
+    warnings.push(
+      `EMAIL_TRANSPORT="dev-outbox" bị bỏ qua trên môi trường ${appEnv} (chỉ dùng trên máy phát triển).`
+    );
   }
 
   if (problems.length > 0) {
@@ -220,9 +278,23 @@ export function parseServerEnv(raw: RawEnv): ParsedServerEnv {
       databaseSslCaFile,
       resendApiKey,
       emailFrom,
+      emailTransport,
     },
     warnings,
   };
+}
+
+export const APP_URL_REQUIRED_MESSAGE =
+  'Production bắt buộc cấu hình APP_URL (ví dụ https://union-hust.vercel.app) để dựng liên kết xác minh email và đặt lại mật khẩu từ địa chỉ đáng tin cậy.';
+
+/**
+ * B1-T7: điều kiện để SERVER ỨNG DỤNG được khởi động (server.ts, api/index.ts) – chặt hơn parseServerEnv.
+ * Production thiếu APP_URL ⇒ EnvConfigError (server.ts thoát; api/index.ts trả 503 không lộ chi tiết).
+ */
+export function assertAppStartupEnv(env: ServerEnv): void {
+  if (env.isProduction && !env.appUrl) {
+    throw new EnvConfigError([APP_URL_REQUIRED_MESSAGE]);
+  }
 }
 
 let cachedEnv: ParsedServerEnv | null = null;

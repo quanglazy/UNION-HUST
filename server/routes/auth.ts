@@ -5,16 +5,14 @@
  * B1-T6: IP client tin cậy (K4, lib/request.ts), Retry-After cho 429, xác minh mật khẩu giả khi email
  * chưa đăng ký (K5), đổi/đặt lại mật khẩu và xác minh email trong transaction (K6), đăng xuất hủy phiên
  * của mọi cookie union_session gửi lên. Status, body và thông báo giữ nguyên.
+ * B1-T7: gửi email qua EmailService (deps.email – Resend / hộp thư giả lập cho developer); quên mật khẩu
+ * có thời gian phản hồi tối thiểu (giảm chênh lệch thời gian giữa email đã/chưa đăng ký) và giới hạn
+ * số email đặt lại mật khẩu gửi tới MỘT tài khoản; liên kết email chỉ dựng từ nguồn tin cậy (getBaseAppUrl).
  */
 import crypto from 'node:crypto';
 import express, { type Response, type Router } from 'express';
 import { DuplicateEmailError } from '../database/errors.ts';
 import type { StoredAccount } from '../db.ts';
-import {
-  isEmailServiceConfigured,
-  sendPasswordResetEmail,
-  sendVerificationEmail,
-} from '../email.ts';
 import {
   HUST_EMAIL_REGEX,
   hashPassword,
@@ -34,13 +32,42 @@ import type { RouteDeps } from './deps.ts';
 const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
 const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * B1-T7 (R1): POST /api/auth/forgot-password trả phản hồi thành công không sớm hơn mốc này kể từ khi
+ * nhận request, dù email đã đăng ký (tạo token + gửi email) hay chưa (không làm gì). Che chênh lệch
+ * khi nhà cung cấp email phản hồi trong khoảng thời gian này; xem docs/API_CONVENTIONS.md mục 9.
+ */
+export const DEFAULT_FORGOT_PASSWORD_MIN_RESPONSE_MS = 1000;
+
+/** B1-T7: tối đa 3 email đặt lại mật khẩu / tài khoản / 15 phút (ngoài giới hạn 5 yêu cầu / IP). */
+const FORGOT_PER_ACCOUNT_MAX = 3;
+const FORGOT_PER_ACCOUNT_WINDOW_MS = 15 * 60 * 1000;
+
+export interface AuthRouterOptions {
+  /** Thời gian phản hồi tối thiểu của forgot-password (mặc định 1000ms). */
+  forgotPasswordMinResponseMs?: number;
+}
+
+function waitUntil(deadline: number): Promise<void> {
+  const remaining = deadline - Date.now();
+  return remaining > 0 ? new Promise((resolve) => setTimeout(resolve, remaining)) : Promise.resolve();
+}
+
 /** D5 (B1-T6): 429 kèm Retry-After = số giây chờ thực tế (cùng giá trị dùng trong câu thông báo). */
 function setRetryAfter(res: Response, retryAfterSec: number) {
   res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterSec))));
 }
 
-export function createAuthRouter({ store, sessions }: RouteDeps): Router {
+export function createAuthRouter(
+  { store, sessions, email: mailer }: RouteDeps,
+  options: AuthRouterOptions = {}
+): Router {
   const router = express.Router();
+  const forgotMinResponseMs = Math.max(
+    0,
+    options.forgotPasswordMinResponseMs ?? DEFAULT_FORGOT_PASSWORD_MIN_RESPONSE_MS
+  );
+  const isEmailServiceConfigured = () => mailer.isConfigured();
   // K5: tạo sẵn hash giả để lần đăng nhập đầu tiên với email chưa đăng ký không chậm hơn bình thường.
   prepareDummyCredential().catch(() => undefined);
 
@@ -172,7 +199,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           Date.now() + VERIFY_TOKEN_TTL_MS
         );
         const verifyUrl = `${getBaseAppUrl(req)}/verify-email?token=${encodeURIComponent(rawVerifyToken)}`;
-        const delivery = await sendVerificationEmail(created.email, verifyUrl);
+        const delivery = await mailer.sendVerificationEmail(created.email, verifyUrl);
         verificationEmailSent = delivery.sent;
       }
 
@@ -389,6 +416,8 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
     '/api/auth/forgot-password',
     verifyMutationCsrf,
     async (req, res, next) => {
+      // R1 (B1-T7): mốc phản hồi sớm nhất, tính từ khi nhận request.
+      const respondNotBefore = Date.now() + forgotMinResponseMs;
       try {
         const ip = getClientIp(req);
         const rate = await store.checkAndRecordRateLimit(
@@ -428,16 +457,30 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
 
         const user = await store.findUserByEmail(email);
         if (user) {
-          const rawResetToken = crypto.randomBytes(32).toString('hex');
-          await store.createAuthToken(
-            user.id,
-            'password_reset',
-            hashToken(rawResetToken),
-            Date.now() + RESET_TOKEN_TTL_MS
+          // B1-T7: giới hạn số email gửi tới MỘT tài khoản (chống spam hộp thư khi kẻ gửi đổi IP).
+          // Vượt giới hạn: không tạo token mới (liên kết đã gửi vẫn dùng được), phản hồi giữ nguyên.
+          const perAccount = await store.checkAndRecordRateLimit(
+            `forgot-account:${user.id}`,
+            FORGOT_PER_ACCOUNT_MAX,
+            FORGOT_PER_ACCOUNT_WINDOW_MS,
+            FORGOT_PER_ACCOUNT_WINDOW_MS
           );
-          const resetUrl = `${getBaseAppUrl(req)}/reset-password?token=${encodeURIComponent(rawResetToken)}`;
-          await sendPasswordResetEmail(user.email, resetUrl);
+          if (perAccount.allowed) {
+            const rawResetToken = crypto.randomBytes(32).toString('hex');
+            await store.createAuthToken(
+              user.id,
+              'password_reset',
+              hashToken(rawResetToken),
+              Date.now() + RESET_TOKEN_TTL_MS
+            );
+            const resetUrl = `${getBaseAppUrl(req)}/reset-password?token=${encodeURIComponent(rawResetToken)}`;
+            // Gửi xong mới phản hồi (không gửi nền: trên Vercel tác vụ sau khi phản hồi không chắc hoàn thành).
+            await mailer.sendPasswordResetEmail(user.email, resetUrl);
+          }
         }
+
+        // R1 (B1-T7): email đã đăng ký hay chưa đều phản hồi tại cùng mốc thời gian tối thiểu.
+        await waitUntil(respondNotBefore);
 
         // Non-enumerating response: never disclose whether the email is registered
         res.json({
@@ -601,7 +644,7 @@ export function createAuthRouter({ store, sessions }: RouteDeps): Router {
           Date.now() + VERIFY_TOKEN_TTL_MS
         );
         const verifyUrl = `${getBaseAppUrl(req)}/verify-email?token=${encodeURIComponent(rawVerifyToken)}`;
-        const delivery = await sendVerificationEmail(auth.user.email, verifyUrl);
+        const delivery = await mailer.sendVerificationEmail(auth.user.email, verifyUrl);
         if (!delivery.sent) {
           res.status(502).json({
             error: delivery.error || 'Không thể gửi email xác minh lúc này.',

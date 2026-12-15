@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assertAppStartupEnv,
   EnvConfigError,
   maskConnectionString,
   parseServerEnv,
@@ -45,6 +46,8 @@ test('valid full local configuration is accepted', () => {
   assert.equal(env.testDatabaseUrl, TEST_DB);
   assert.deepEqual(warnings, []);
 });
+
+const PROD_APP_URL = 'https://union-hust.example.com';
 
 test('app environment is derived from NODE_ENV / VERCEL_ENV when APP_ENV is empty', () => {
   assert.equal(parseServerEnv({ NODE_ENV: 'production' }).env.appEnv, 'production');
@@ -100,6 +103,52 @@ test('production with missing optional services only warns (does not block curre
   assert.ok(warnings.some((w) => w.includes('DATABASE_URL')));
   assert.ok(warnings.some((w) => w.includes('APP_URL')));
   assert.ok(warnings.some((w) => w.includes('RESEND_API_KEY')));
+});
+
+test('B1-T7: the app server requires a valid https APP_URL in production (email links only from a trusted address)', () => {
+  const startup = (raw: Record<string, string | undefined>) => assertAppStartupEnv(parseServerEnv(raw).env);
+  for (const raw of [
+    { APP_ENV: 'production' },
+    { NODE_ENV: 'production' },
+    { VERCEL_ENV: 'production' },
+    { APP_ENV: 'production', APP_URL: '   ' },
+    { APP_ENV: 'production', APP_URL: 'http://union-hust.example.com' },
+    { APP_ENV: 'production', APP_URL: 'https://union-hust.example.com/app' },
+  ]) {
+    assert.throws(() => startup(raw), (err: unknown) => {
+      assert.ok(err instanceof EnvConfigError, JSON.stringify(raw));
+      assert.match(err.message, /APP_URL/);
+      return true;
+    });
+  }
+  assert.doesNotThrow(() => startup({ APP_ENV: 'production', APP_URL: PROD_APP_URL }));
+  // Chạy bản production trên máy (npm start) với APP_URL loopback http vẫn được phép.
+  assert.doesNotThrow(() => startup({ NODE_ENV: 'production', APP_URL: 'http://localhost:3000' }));
+  assert.equal(parseServerEnv({ NODE_ENV: 'production', APP_URL: 'http://localhost:3000' }).env.appUrl, 'http://localhost:3000');
+  assert.equal(parseServerEnv({ APP_ENV: 'production', APP_URL: 'https://union-hust.example.com/' }).env.appUrl, PROD_APP_URL);
+  // Ngoài production APP_URL vẫn tùy chọn (staging/preview dùng host do Vercel đặt).
+  assert.doesNotThrow(() => startup({ VERCEL_ENV: 'preview' }));
+  assert.doesNotThrow(() => startup({}));
+});
+
+test('B1-T7: APP_URL must be a bare origin in every environment', () => {
+  for (const bad of ['https://a.example.com/path', 'https://a.example.com/?x=1', 'https://a.example.com/#x', 'https://user:pw@a.example.com', 'ftp://a.example.com']) {
+    assert.throws(() => parseServerEnv({ APP_URL: bad }), EnvConfigError, bad);
+  }
+  assert.equal(parseServerEnv({ APP_URL: 'http://127.0.0.1:3107' }).env.appUrl, 'http://127.0.0.1:3107');
+});
+
+test('B1-T7: EMAIL_TRANSPORT accepts "", resend, dev-outbox; dev-outbox is ignored (warning) on staging/production', () => {
+  assert.equal(parseServerEnv({}).env.emailTransport, '');
+  assert.equal(parseServerEnv({ EMAIL_TRANSPORT: 'resend' }).env.emailTransport, 'resend');
+  const dev = parseServerEnv({ EMAIL_TRANSPORT: 'dev-outbox' });
+  assert.equal(dev.env.emailTransport, 'dev-outbox');
+  assert.deepEqual(dev.warnings, []);
+  assert.throws(() => parseServerEnv({ EMAIL_TRANSPORT: 'smtp' }), EnvConfigError);
+  const prod = parseServerEnv({ APP_ENV: 'production', APP_URL: PROD_APP_URL, EMAIL_TRANSPORT: 'dev-outbox' });
+  assert.ok(prod.warnings.some((w) => w.includes('dev-outbox')));
+  const staging = parseServerEnv({ VERCEL_ENV: 'preview', EMAIL_TRANSPORT: 'dev-outbox' });
+  assert.ok(staging.warnings.some((w) => w.includes('dev-outbox')));
 });
 
 test('connection strings are masked before logging', () => {

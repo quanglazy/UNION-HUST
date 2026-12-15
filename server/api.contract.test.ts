@@ -15,16 +15,28 @@
  *   K4 ở B1-T6; tất cả đã trở thành test thường.
  * - B1-T6: kiểm thử K4 (IP tin cậy), K5 (timing), K6 (transaction/đồng thời), Retry-After, cookie
  *   SameSite=Lax, CSRF/CORS, security headers (helmet), D7, che dữ liệu trong log, dọn dữ liệu hết hạn.
+ * - B1-T7: token xác minh/đặt lại (hash, hạn, một lần, đồng thời, rollback), gửi lại, giới hạn gửi email,
+ *   quên mật khẩu (không gửi thư tới email chưa đăng ký, thời gian phản hồi), APP_URL / chống giả mạo host,
+ *   hộp thư giả lập cho developer (chỉ localhost, không bao giờ trên production), requireVerifiedEmail.
  * - Mọi phản hồi VÀ mọi dòng log trong suốt bộ test được thu thập và quét ở cuối: không được chứa
  *   hash/salt mật khẩu, hash token, token phiên, token email, mật khẩu, cookie hay email.
  */
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import net, { type AddressInfo } from 'node:net';
 import zlib from 'node:zlib';
-import type { Server } from 'node:http';
+import http, { type Server } from 'node:http';
+import express from 'express';
 import { createApp, type CreateAppOptions, SESSION_COOKIE_NAME } from './createApp.ts';
 import { normalizeIp } from './lib/request.ts';
+import { hashToken } from './lib/credentials.ts';
+import { createSessionManager } from './lib/session.ts';
+import {
+  createRequireVerifiedEmail,
+  EMAIL_VERIFICATION_REQUIRED_MESSAGE,
+  LOGIN_REQUIRED_MESSAGE,
+  verifiedAuthOf,
+} from './middleware/requireVerifiedEmail.ts';
 import { type AccountStore, createAccountStore } from './db.ts';
 import {
   API_NOT_FOUND_MESSAGE,
@@ -84,6 +96,9 @@ const realFetch = globalThis.fetch;
 interface SentEmail { to: string[]; subject: string; text: string; html: string }
 const outbox: SentEmail[] = [];
 let resendStatus = 200;
+// B1-T7: mô phỏng nhà cung cấp email chậm / lỗi kết nối.
+let resendDelayMs = 0;
+let resendNetworkError = false;
 const collected: { where: string; text: string }[] = [];
 const logLines: string[] = [];
 const captureLogger = { info: (l: string) => { logLines.push(l); }, error: (l: string) => { logLines.push(l); } };
@@ -342,6 +357,8 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.startsWith('https://api.resend.com/')) {
+        if (resendNetworkError) throw new TypeError('fetch failed');
+        if (resendDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, resendDelayMs));
         const body = JSON.parse(String(init?.body ?? '{}'));
         outbox.push({ to: body.to, subject: body.subject, text: body.text, html: body.html });
         return new Response(JSON.stringify({ id: 'fake' }), { status: resendStatus });
@@ -373,6 +390,8 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
   beforeEach(async () => {
     emailServiceOff();
     resendStatus = 200;
+    resendDelayMs = 0;
+    resendNetworkError = false;
     await clearRateLimits();
   });
 
@@ -1938,6 +1957,624 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
       const keys = (await sql('SELECT limit_key FROM auth_rate_limits ORDER BY limit_key')).map((r) => r.limit_key);
       assert.deepEqual(keys, ['cu-dang-bi-chan', 'moi', 'register:127.0.0.1'], 'chỉ bộ đếm còn tác dụng được giữ');
       assert.equal((await sql('SELECT count(*)::int AS n FROM users WHERE id = $1', [u.id]))[0].n, 1);
+    });
+  });
+
+  // =========================================================================
+  // B1-T7 – Email Verification Foundation
+  // =========================================================================
+  describe('B1-T7 – xác minh email, quên mật khẩu, hộp thư giả lập, APP_URL', () => {
+    const ENV_KEYS = ['EMAIL_TRANSPORT', 'APP_ENV', 'NODE_ENV', 'VERCEL', 'VERCEL_ENV', 'APP_URL'] as const;
+    let savedEnv: Record<string, string | undefined> = {};
+    beforeEach(() => {
+      savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    });
+    afterEach(() => {
+      for (const k of ENV_KEYS) {
+        if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k];
+      }
+    });
+
+    /** App riêng trên CÙNG database kiểm thử (log vào bộ quét chung). */
+    async function startT7App(opts: Partial<CreateAppOptions> = {}) {
+      const { app, email } = await createApp({ store, logger: captureLogger, ...opts });
+      const srv = await new Promise<Server>((resolve) => {
+        const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const port = (srv.address() as AddressInfo).port;
+      const url = `http://127.0.0.1:${port}`;
+      async function call(method: string, urlPath: string, o: { body?: unknown; cookie?: string | null; headers?: Record<string, string>; collect?: boolean } = {}) {
+        const headers: Record<string, string> = { ...(o.headers ?? {}) };
+        if (method !== 'GET') headers['X-Requested-With'] = 'XMLHttpRequest';
+        if (o.body !== undefined) headers['Content-Type'] = 'application/json';
+        if (o.cookie) headers['Cookie'] = o.cookie;
+        const res = await realFetch(`${url}${urlPath}`, { method, headers, body: o.body !== undefined ? JSON.stringify(o.body) : undefined });
+        const text = await res.text();
+        // Phản hồi của /api/dev/mail CHỨA token theo đúng mục đích (chỉ cho developer trên máy) ⇒ không đưa vào bộ quét.
+        if (o.collect !== false) collected.push({ where: `${method} ${urlPath} (app T7) → ${res.status}`, text });
+        let data: any = null;
+        try { data = JSON.parse(text); } catch { data = null; }
+        const setCookie = res.headers.getSetCookie().filter((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`) && !c.includes('Partitioned')).at(-1);
+        const m = setCookie?.match(new RegExp(`${SESSION_COOKIE_NAME}=([^;]*)`));
+        return { status: res.status, text, data, headers: res.headers, cookie: m && m[1] ? `${SESSION_COOKIE_NAME}=${m[1]}` : null };
+      }
+      /** Request với header Host tùy ý (fetch không cho đặt Host). */
+      function rawCall(method: string, urlPath: string, o: { host: string; body?: unknown; headers?: Record<string, string> }) {
+        return new Promise<{ status: number; text: string; data: any }>((resolve, reject) => {
+          const body = o.body !== undefined ? JSON.stringify(o.body) : undefined;
+          const req = http.request({
+            host: '127.0.0.1', port, method, path: urlPath, setHost: false,
+            headers: {
+              ...(o.host ? { Host: o.host } : {}),
+              ...(method !== 'GET' ? { 'X-Requested-With': 'XMLHttpRequest' } : {}),
+              ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+              ...(o.headers ?? {}),
+            },
+          }, (res) => {
+            let text = '';
+            res.setEncoding('utf8');
+            res.on('data', (d) => { text += d; });
+            res.on('end', () => {
+              let data: any = null;
+              try { data = JSON.parse(text); } catch { data = null; }
+              if (!urlPath.startsWith('/api/dev/mail')) collected.push({ where: `${method} ${urlPath} (app T7, Host ${o.host}) → ${res.statusCode}`, text });
+              resolve({ status: res.statusCode ?? 0, text, data });
+            });
+          });
+          req.on('error', reject);
+          if (body) req.write(body);
+          req.end();
+        });
+      }
+      /** Đọc hộp thư giả lập; thư đọc được thêm vào outbox để token trong đó được bộ quét rò rỉ kiểm tra. */
+      async function devMail(to?: string) {
+        const r = await call('GET', `/api/dev/mail${to ? `?to=${encodeURIComponent(to)}` : ''}`, { collect: false, headers: { Accept: 'application/json' } });
+        if (r.status === 200) {
+          for (const m of r.data.messages) {
+            if (!outbox.some((o) => o.text === m.text)) outbox.push({ to: [m.to], subject: m.subject, text: m.text, html: '' });
+          }
+        }
+        return r;
+      }
+      return { url, port, email, call, rawCall, devMail, close: () => new Promise<void>((resolve) => srv.close(() => resolve())) };
+    }
+
+    function devOutboxEnv() {
+      process.env.EMAIL_TRANSPORT = 'dev-outbox';
+      process.env.APP_ENV = 'development';
+      delete process.env.NODE_ENV;
+      delete process.env.VERCEL;
+      delete process.env.VERCEL_ENV;
+    }
+
+    const authTokensOf = async (userId: string, purpose: string) =>
+      sql('SELECT token_hash, expires_at, used_at, created_at FROM auth_tokens WHERE user_id = $1 AND purpose = $2 ORDER BY created_at', [userId, purpose]);
+
+    // ---------------------------------------------------------------- xác minh email
+    it('token xác minh: chỉ lưu hash SHA-256 (không lưu token gốc), hạn đúng 24 giờ, mục đích email_verification', async () => {
+      emailServiceOn();
+      const email = nextEmail('t7tok');
+      const r = await api('POST', '/api/auth/register', { body: { email, password: STRONG_PW, confirmPassword: STRONG_PW } });
+      assert.equal(r.status, 201);
+      assert.equal(r.data.verificationEmailSent, true);
+      const raw = tokenFrom(lastEmailTo(email), '/verify-email');
+      const rows = await authTokensOf(r.data.user.id, 'email_verification');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].token_hash, hashToken(raw));
+      assert.notEqual(rows[0].token_hash, raw);
+      assert.equal(Number(rows[0].expires_at) - Number(rows[0].created_at), 24 * 60 * 60 * 1000);
+      assert.equal(rows[0].used_at, null);
+      const anywhere = await sql('SELECT count(*)::int AS n FROM auth_tokens WHERE token_hash = $1 OR user_id = $1', [raw]);
+      assert.equal(anywhere[0].n, 0, 'token gốc không nằm trong database');
+      assert.equal((await sql('SELECT email_verified FROM users WHERE id = $1', [r.data.user.id]))[0].email_verified, false);
+    });
+
+    it('token hợp lệ → email_verified = TRUE trong PostgreSQL, token được đánh dấu đã dùng; dùng lại / sai / hết hạn → 400 và trạng thái không đổi', async () => {
+      emailServiceOn();
+      const ok = await registerUser();
+      const okToken = tokenFrom(lastEmailTo(ok.email), '/verify-email');
+      const v = await api('POST', '/api/auth/verify-email', { body: { token: okToken } });
+      assert.equal(v.status, 200);
+      assert.equal((await sql('SELECT email_verified FROM users WHERE id = $1', [ok.id]))[0].email_verified, true);
+      const used = await authTokensOf(ok.id, 'email_verification');
+      assert.equal(used.length, 1);
+      assert.ok(Number(used[0].used_at) > 0, 'token đã được đánh dấu used_at');
+      const reuse = await api('POST', '/api/auth/verify-email', { body: { token: okToken } });
+      assertErrorBody(reuse, 400);
+      assert.equal(reuse.data.error, 'Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng.');
+
+      const expired = await registerUser();
+      const expiredToken = tokenFrom(lastEmailTo(expired.email), '/verify-email');
+      await sql("UPDATE auth_tokens SET expires_at = $1 WHERE user_id = $2 AND purpose = 'email_verification'", [Date.now() - 1, expired.id]);
+      const e = await api('POST', '/api/auth/verify-email', { body: { token: expiredToken } });
+      assertErrorBody(e, 400);
+      assert.equal(e.data.error, 'Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng.');
+      assert.equal((await sql('SELECT email_verified FROM users WHERE id = $1', [expired.id]))[0].email_verified, false);
+      assert.equal((await authTokensOf(expired.id, 'email_verification'))[0].used_at, null, 'token hết hạn không bị đánh dấu đã dùng');
+
+      const wrong = await api('POST', '/api/auth/verify-email', { body: { token: okToken.replace(/.$/, (c) => (c === '0' ? '1' : '0')) } });
+      assertErrorBody(wrong, 400);
+      assert.equal(wrong.data.error, 'Liên kết xác minh email không hợp lệ, đã hết hạn hoặc đã được sử dụng.');
+    });
+
+    it('gửi lại email xác minh: mỗi lần thay token cũ (chỉ còn MỘT token chưa dùng); token cũ → 400, token mới → 200', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const tokens = [tokenFrom(lastEmailTo(u.email), '/verify-email')];
+      for (let i = 0; i < 2; i++) {
+        assert.equal((await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie })).status, 200);
+        tokens.push(tokenFrom(lastEmailTo(u.email), '/verify-email'));
+        const unused = (await authTokensOf(u.id, 'email_verification')).filter((t) => t.used_at === null);
+        assert.equal(unused.length, 1);
+        assert.equal(unused[0].token_hash, hashToken(tokens.at(-1)!));
+      }
+      assert.equal(new Set(tokens).size, 3);
+      for (const old of tokens.slice(0, -1)) assertErrorBody(await api('POST', '/api/auth/verify-email', { body: { token: old } }), 400);
+      assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: tokens.at(-1) } })).status, 200);
+    });
+
+    it('đồng thời: 3 yêu cầu gửi lại cùng lúc → đúng MỘT token dùng được, các token khác → 400; không lỗi 500', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const before = outbox.length;
+      const results = await Promise.all(Array.from({ length: 3 }, () => api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie })));
+      for (const r of results) assert.equal(r.status, 200, r.text);
+      const sent = outbox.slice(before).filter((m) => m.to.includes(u.email)).map((m) => tokenFrom(m, '/verify-email'));
+      assert.equal(sent.length, 3);
+      assert.equal((await authTokensOf(u.id, 'email_verification')).filter((t) => t.used_at === null).length, 1);
+      const outcomes = [];
+      for (const token of sent) outcomes.push((await api('POST', '/api/auth/verify-email', { body: { token } })).status);
+      assert.deepEqual(outcomes.sort(), [200, 400, 400]);
+    });
+
+    it('đồng thời: xác minh song song với gửi lại → không lỗi 500; trạng thái cuối nhất quán', async () => {
+      emailServiceOn();
+      for (let round = 0; round < 4; round++) {
+        await clearRateLimits();
+        const u = await registerUser();
+        const token = tokenFrom(lastEmailTo(u.email), '/verify-email');
+        const [verify, resend] = await Promise.all([
+          api('POST', '/api/auth/verify-email', { body: { token } }),
+          api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie }),
+        ]);
+        assert.ok([200, 400].includes(verify.status), verify.text);
+        assert.equal(resend.status, 200, resend.text);
+        const verified = (await sql('SELECT email_verified FROM users WHERE id = $1', [u.id]))[0].email_verified;
+        assert.equal(verified, verify.status === 200);
+      }
+    });
+
+    it('rollback: lỗi database khi tạo token mới (gửi lại) → 500; token cũ KHÔNG bị hủy và vẫn dùng được', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const oldToken = tokenFrom(lastEmailTo(u.email), '/verify-email');
+      assert.match(u.id, /^u-[0-9a-f]{20}$/);
+      await sql(`CREATE OR REPLACE FUNCTION t7_injected_failure() RETURNS trigger LANGUAGE plpgsql AS $fn$
+        BEGIN RAISE EXCEPTION 't7 injected failure'; END $fn$`);
+      await sql(`CREATE TRIGGER t7_injected_failure BEFORE INSERT ON auth_tokens FOR EACH ROW WHEN (NEW.user_id = '${u.id}') EXECUTE FUNCTION t7_injected_failure()`);
+      const sent = outbox.length;
+      try {
+        const r = await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie });
+        assert.equal(r.status, 500);
+        assert.deepEqual(r.data, { error: GENERIC_500 });
+      } finally {
+        await sql('DROP TRIGGER IF EXISTS t7_injected_failure ON auth_tokens');
+      }
+      assert.equal(outbox.length, sent, 'không gửi email khi chưa lưu được token');
+      const rows = await authTokensOf(u.id, 'email_verification');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].token_hash, hashToken(oldToken));
+      assert.equal((await api('POST', '/api/auth/verify-email', { body: { token: oldToken } })).status, 200);
+    });
+
+    it('giới hạn gửi lại: 3 lần / tài khoản / 15 phút → 429 + Retry-After; không gửi email, không đổi token khi bị chặn', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      for (let i = 0; i < 3; i++) assert.equal((await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie })).status, 200);
+      const current = tokenFrom(lastEmailTo(u.email), '/verify-email');
+      const sent = outbox.length;
+      const blocked = await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie });
+      assertErrorBody(blocked, 429);
+      assert.equal(blocked.headers.get('retry-after'), '900');
+      assert.equal(outbox.length, sent);
+      assert.equal(((await authTokensOf(u.id, 'email_verification')).filter((t) => t.used_at === null))[0].token_hash, hashToken(current));
+    });
+
+    // ---------------------------------------------------------------- quên / đặt lại mật khẩu
+    it('quên mật khẩu với email CHƯA đăng ký: phản hồi giống hệt email đã đăng ký; KHÔNG gửi email, không tạo token', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const ghost = nextEmail('t7ghost');
+      const tokensBefore = (await sql('SELECT count(*)::int AS n FROM auth_tokens'))[0].n;
+      const sentBefore = outbox.length;
+      const unknown = await api('POST', '/api/auth/forgot-password', { body: { email: ghost } });
+      assert.equal((await sql('SELECT count(*)::int AS n FROM auth_tokens'))[0].n, tokensBefore);
+      assert.equal(outbox.length, sentBefore);
+      assert.ok(!outbox.some((m) => m.to.includes(ghost)));
+      const known = await api('POST', '/api/auth/forgot-password', { body: { email: u.email } });
+      assert.equal(unknown.status, 200);
+      assert.equal(known.status, 200);
+      assert.equal(unknown.text, known.text);
+      assert.equal(outbox.length, sentBefore + 1);
+    });
+
+    it('quên mật khẩu: tối đa 3 email / tài khoản / 15 phút; yêu cầu thứ 4 vẫn nhận phản hồi giống hệt nhưng không gửi thư, liên kết cũ vẫn dùng được', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const bodies: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        const r = await api('POST', '/api/auth/forgot-password', { body: { email: u.email } });
+        assert.equal(r.status, 200);
+        bodies.push(r.text);
+      }
+      const third = tokenFrom(lastEmailTo(u.email), '/reset-password');
+      const sent = outbox.length;
+      const fourth = await api('POST', '/api/auth/forgot-password', { body: { email: u.email } });
+      assert.equal(fourth.status, 200);
+      assert.equal(fourth.headers.get('retry-after'), null, 'không để lộ việc tài khoản bị giới hạn');
+      bodies.push(fourth.text);
+      assert.equal(new Set(bodies).size, 1);
+      assert.equal(outbox.length, sent, 'không gửi email thứ 4');
+      const pw = 'DatLaiT7Pass2026';
+      const reset = await api('POST', '/api/auth/reset-password', { body: { token: third, newPassword: pw, confirmNewPassword: pw } });
+      assert.equal(reset.status, 200, reset.text);
+      assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: pw } })).status, 200);
+    });
+
+    it('đặt lại mật khẩu: token hợp lệ đổi mật khẩu + hủy MỌI phiên; token hết hạn / đã dùng → 400 và mật khẩu không đổi', async () => {
+      emailServiceOn();
+      const u = await registerUser();
+      const second = await api('POST', '/api/auth/login', { body: { email: u.email, password: u.password } });
+      await api('POST', '/api/auth/forgot-password', { body: { email: u.email } });
+      const token = tokenFrom(lastEmailTo(u.email), '/reset-password');
+      const row = (await authTokensOf(u.id, 'password_reset'))[0];
+      assert.equal(row.token_hash, hashToken(token));
+      assert.equal(Number(row.expires_at) - Number(row.created_at), 30 * 60 * 1000, 'hạn 30 phút giữ nguyên');
+      const pw = 'DatLaiT7bPass2026';
+      assert.equal((await api('POST', '/api/auth/reset-password', { body: { token, newPassword: pw, confirmNewPassword: pw } })).status, 200);
+      assert.equal((await me(u.cookie)).data.authenticated, false);
+      assert.equal((await me(second.cookie)).data.authenticated, false);
+      assertErrorBody(await api('POST', '/api/auth/reset-password', { body: { token, newPassword: 'KhacHanT7Pass2026', confirmNewPassword: 'KhacHanT7Pass2026' } }), 400);
+      assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: pw } })).status, 200);
+
+      await clearRateLimits();
+      await api('POST', '/api/auth/forgot-password', { body: { email: u.email } });
+      const expiredToken = tokenFrom(lastEmailTo(u.email), '/reset-password');
+      await sql("UPDATE auth_tokens SET expires_at = $1 WHERE user_id = $2 AND purpose = 'password_reset' AND used_at IS NULL", [Date.now() - 1, u.id]);
+      assertErrorBody(await api('POST', '/api/auth/reset-password', { body: { token: expiredToken, newPassword: 'KhacHanT7cPass2026', confirmNewPassword: 'KhacHanT7cPass2026' } }), 400);
+      assert.equal((await api('POST', '/api/auth/login', { body: { email: u.email, password: pw } })).status, 200, 'mật khẩu không đổi');
+    });
+
+    it('nhà cung cấp email lỗi kết nối (mock): đăng ký 201 verificationEmailSent=false; gửi lại 502; quên mật khẩu vẫn 200 chung; log không lộ key/email/token', async () => {
+      emailServiceOn();
+      resendNetworkError = true;
+      const email = nextEmail('t7net');
+      await sql("DELETE FROM auth_rate_limits WHERE limit_key LIKE 'register:%'");
+      const reg = await api('POST', '/api/auth/register', { body: { email, password: STRONG_PW, confirmPassword: STRONG_PW } });
+      assert.equal(reg.status, 201);
+      assert.equal(reg.data.verificationEmailSent, false);
+      assert.equal(reg.data.emailServiceConfigured, true);
+      const resend = await api('POST', '/api/auth/verify-email/resend', { cookie: reg.cookie });
+      assertErrorBody(resend, 502);
+      assert.equal(resend.data.error, 'Không thể kết nối tới dịch vụ gửi email lúc này.');
+      const forgot = await api('POST', '/api/auth/forgot-password', { body: { email } });
+      assert.equal(forgot.status, 200);
+      const emailLogs = logLines.filter((l) => l.startsWith('[email]'));
+      assert.ok(emailLogs.some((l) => l.includes('lỗi kết nối')), 'lỗi gửi email được ghi log (chỉ loại lỗi)');
+      for (const l of emailLogs) {
+        assert.ok(!l.includes('re_contract_test_fake_key') && !l.includes(email) && !/[0-9a-f]{32,}/.test(l), l);
+      }
+    });
+
+    it('chưa cấu hình Resend: capabilities false; đăng ký không tạo token, không gọi nhà cung cấp; gửi lại / quên mật khẩu → 503 trung thực', async () => {
+      emailServiceOff();
+      const sent = outbox.length;
+      const cap = await api('GET', '/api/auth/capabilities');
+      assert.equal(cap.data.emailServiceConfigured, false);
+      const u = await registerUser();
+      assert.equal(u.user.emailVerified, false);
+      assert.equal((await sql('SELECT count(*)::int AS n FROM auth_tokens WHERE user_id = $1', [u.id]))[0].n, 0);
+      const resend = await api('POST', '/api/auth/verify-email/resend', { cookie: u.cookie });
+      assertErrorBody(resend, 503);
+      assert.equal(resend.data.emailServiceConfigured, false);
+      const forgot = await api('POST', '/api/auth/forgot-password', { body: { email: u.email } });
+      assertErrorBody(forgot, 503);
+      assert.equal(forgot.data.emailServiceConfigured, false);
+      assert.match(forgot.data.error, /không giả lập gửi email thành công/);
+      assert.equal(outbox.length, sent);
+    });
+
+    // ---------------------------------------------------------------- R1: thời gian phản hồi quên mật khẩu
+    it('R1: quên mật khẩu phản hồi tại cùng mốc tối thiểu (1000ms) dù email đã/chưa đăng ký (nhà cung cấp trễ 300ms); không có mốc thì chênh lệch rõ', async () => {
+      emailServiceOn();
+      resendDelayMs = 300;
+      const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+      const u = await registerUser();
+      const padded = await startT7App();
+      const bare = await startT7App({ forgotPasswordMinResponseMs: 0 });
+      const measure = async (t7: typeof padded, email: string) => {
+        await clearRateLimits();
+        const start = performance.now();
+        const r = await t7.call('POST', '/api/auth/forgot-password', { body: { email } });
+        const ms = performance.now() - start;
+        assert.equal(r.status, 200, r.text);
+        return { ms, text: r.text };
+      };
+      try {
+        const known: number[] = [];
+        const unknown: number[] = [];
+        for (let i = 0; i < 5; i++) {
+          const k = await measure(padded, u.email);
+          const g = await measure(padded, nextEmail('t7r1'));
+          assert.equal(k.text, g.text);
+          known.push(k.ms);
+          unknown.push(g.ms);
+        }
+        for (const ms of [...known, ...unknown]) assert.ok(ms >= 990, `phản hồi sớm hơn mốc tối thiểu: ${ms.toFixed(1)}ms`);
+        const gap = Math.abs(median(known) - median(unknown));
+        assert.ok(gap < 80, `chênh lệch trung vị ${gap.toFixed(1)}ms (đã đăng ký ${median(known).toFixed(1)}ms, chưa đăng ký ${median(unknown).toFixed(1)}ms)`);
+
+        const bareKnown: number[] = [];
+        const bareUnknown: number[] = [];
+        for (let i = 0; i < 3; i++) {
+          bareKnown.push((await measure(bare, u.email)).ms);
+          bareUnknown.push((await measure(bare, nextEmail('t7r1b'))).ms);
+        }
+        assert.ok(median(bareKnown) - median(bareUnknown) > 250, 'không có mốc tối thiểu thì độ trễ gửi email lộ ra (đối chứng)');
+      } finally {
+        await padded.close();
+        await bare.close();
+      }
+    });
+
+    // ---------------------------------------------------------------- APP_URL và chống giả mạo host
+    it('APP_URL hợp lệ: liên kết email luôn dùng APP_URL, bỏ qua Host / X-Forwarded-Host do client gửi', async () => {
+      emailServiceOn();
+      process.env.APP_URL = 'https://union-hust.example.com/';
+      const t7 = await startT7App();
+      try {
+        const u = await registerUser();
+        const r = await t7.rawCall('POST', '/api/auth/forgot-password', { host: 'evil.example.com', body: { email: u.email }, headers: { 'X-Forwarded-Host': 'evil2.example.com' } });
+        assert.equal(r.status, 200, r.text);
+        const mail = lastEmailTo(u.email)!;
+        assert.match(mail.text, /https:\/\/union-hust\.example\.com\/reset-password\?token=[0-9a-f]{64}/);
+        assert.ok(!mail.text.includes('evil') && !mail.html.includes('evil'));
+      } finally {
+        await t7.close();
+      }
+    });
+
+    it('không có APP_URL (máy phát triển): Host lạ do client gửi KHÔNG được dùng trong liên kết (dùng http://localhost:<cổng>); Host loopback giữ nguyên', async () => {
+      emailServiceOn();
+      delete process.env.APP_URL;
+      const t7 = await startT7App();
+      try {
+        const cases: [string, string][] = [
+          ['evil.example.com', `http://localhost:${t7.port}/reset-password?token=`],
+          ['localhost.evil.example.com', `http://localhost:${t7.port}/reset-password?token=`],
+          [`localhost:${t7.port}`, `http://localhost:${t7.port}/reset-password?token=`],
+          [`127.0.0.1:${t7.port}`, `http://127.0.0.1:${t7.port}/reset-password?token=`],
+        ];
+        for (const [hostHeader, expected] of cases) {
+          await clearRateLimits();
+          const u = await registerUser();
+          const r = await t7.rawCall('POST', '/api/auth/forgot-password', { host: hostHeader, body: { email: u.email } });
+          assert.equal(r.status, 200, `${hostHeader}: ${r.text}`);
+          const text = lastEmailTo(u.email)!.text;
+          assert.ok(text.includes(expected), `${hostHeader}: ${text}`);
+          assert.ok(!text.includes('evil'), hostHeader);
+        }
+        // APP_URL sai định dạng lúc chạy bị bỏ qua (server.ts đã từ chối khởi động với giá trị này).
+        process.env.APP_URL = 'https://evil.example.com/path?x=1';
+        await clearRateLimits();
+        const u = await registerUser();
+        await t7.rawCall('POST', '/api/auth/forgot-password', { host: 'evil.example.com', body: { email: u.email } });
+        assert.ok(lastEmailTo(u.email)!.text.includes(`http://localhost:${t7.port}/reset-password?token=`));
+      } finally {
+        await t7.close();
+      }
+    });
+
+    it('chế độ Vercel: APP_URL được ưu tiên hơn host do proxy đặt; không có APP_URL (preview) dùng host + proto của Vercel', async () => {
+      emailServiceOn();
+      const t7 = await startT7App({ clientIpSource: 'vercel' });
+      try {
+        process.env.APP_URL = 'https://union-hust.example.com';
+        let u = await registerUser();
+        const vercelHeaders = { 'X-Forwarded-Host': 'preview-abc.vercel.app', 'X-Forwarded-Proto': 'https', Origin: 'https://preview-abc.vercel.app' };
+        assert.equal((await t7.call('POST', '/api/auth/forgot-password', { body: { email: u.email }, headers: vercelHeaders })).status, 200);
+        assert.match(lastEmailTo(u.email)!.text, /https:\/\/union-hust\.example\.com\/reset-password\?token=/);
+        delete process.env.APP_URL;
+        await clearRateLimits();
+        u = await registerUser();
+        assert.equal((await t7.call('POST', '/api/auth/forgot-password', { body: { email: u.email }, headers: vercelHeaders })).status, 200);
+        assert.match(lastEmailTo(u.email)!.text, /https:\/\/preview-abc\.vercel\.app\/reset-password\?token=/);
+      } finally {
+        await t7.close();
+      }
+    });
+
+    // ---------------------------------------------------------------- hộp thư giả lập cho developer
+    it('dev-outbox (localhost, bật tường minh): đăng ký → thư vào hộp thư giả lập, KHÔNG gọi Resend; liên kết lấy từ /api/dev/mail xác minh được email', async () => {
+      devOutboxEnv();
+      emailServiceOn(); // có cả RESEND_API_KEY: dev-outbox bật tường minh vẫn được ưu tiên ⇒ không gửi email thật khi kiểm thử
+      const t7 = await startT7App({ allowDevOutbox: true });
+      try {
+        assert.equal(t7.email.transport(), 'dev-outbox');
+        assert.equal((await t7.call('GET', '/api/auth/capabilities')).data.emailServiceConfigured, true);
+        const resendCalls = outbox.length;
+        const email = nextEmail('t7dev');
+        await sql("DELETE FROM auth_rate_limits WHERE limit_key LIKE 'register:%'");
+        const reg = await t7.call('POST', '/api/auth/register', { body: { email, password: STRONG_PW, confirmPassword: STRONG_PW } });
+        assert.equal(reg.status, 201);
+        assert.equal(reg.data.verificationEmailSent, true);
+        assert.equal(outbox.length, resendCalls, 'không gọi api.resend.com');
+
+        const box = await t7.devMail(email);
+        assert.equal(box.status, 200);
+        assert.equal(box.headers.get('cache-control'), 'no-store');
+        assert.equal(box.data.transport, 'dev-outbox');
+        assert.equal(box.data.messages.length, 1);
+        const msg = box.data.messages[0];
+        assert.deepEqual(Object.keys(msg).sort(), ['createdAt', 'id', 'links', 'subject', 'text', 'to']);
+        assert.equal(msg.to, email);
+        assert.equal(msg.subject, 'Xác minh email tài khoản UNION HUST');
+        assert.equal(msg.links.length, 1);
+        const link = new URL(msg.links[0]);
+        assert.equal(link.pathname, '/verify-email');
+        const token = link.searchParams.get('token')!;
+        assert.match(token, /^[0-9a-f]{64}$/);
+
+        const verify = await t7.call('POST', '/api/auth/verify-email', { body: { token } });
+        assert.equal(verify.status, 200);
+        assert.equal(verify.data.user.emailVerified, true);
+
+        // Gửi lại (đã xác minh) / quên mật khẩu cũng đi vào hộp thư giả lập.
+        const resend = await t7.call('POST', '/api/auth/verify-email/resend', { cookie: reg.cookie });
+        assert.equal(resend.status, 200);
+        assert.equal(resend.data.message, 'Email tài khoản này đã được xác minh.');
+        const forgot = await t7.call('POST', '/api/auth/forgot-password', { body: { email } });
+        assert.equal(forgot.status, 200);
+        const after = await t7.devMail(email);
+        assert.equal(after.data.messages.length, 2);
+        assert.equal(after.data.messages[0].subject, 'Đặt lại mật khẩu tài khoản UNION HUST');
+        assert.equal(outbox.length - resendCalls, 2, 'chỉ hai thư (do bộ test chép từ hộp thư giả lập), không có lời gọi Resend');
+
+        // Giao diện HTML cho trình duyệt: liên kết bấm được, không có script.
+        const html = await realFetch(`${t7.url}/api/dev/mail`, { headers: { Accept: 'text/html' } });
+        const page = await html.text();
+        assert.match(html.headers.get('content-type') ?? '', /text\/html/);
+        assert.match(html.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+        assert.ok(page.includes('<a href="http://'));
+        assert.ok(!page.includes('<script'));
+      } finally {
+        t7.email.devOutbox?.clear();
+        await t7.close();
+      }
+    });
+
+    it('dev-outbox: Host không phải loopback (DNS rebinding) → 404; không bật allowDevOutbox (như api/index.ts) → 404 và không dùng hộp thư giả lập', async () => {
+      devOutboxEnv();
+      const t7 = await startT7App({ allowDevOutbox: true });
+      const plain = await startT7App();
+      try {
+        // Thiếu Host: chính Node.js từ chối (400) trước khi tới route – cũng không đọc được hộp thư.
+        assert.notEqual((await t7.rawCall('GET', '/api/dev/mail', { host: '' })).status, 200);
+        for (const hostHeader of ['evil.example.com', 'evil.example.com:80', `localhost.evil.example.com:${t7.port}`, 'localhost@evil.example.com']) {
+          const r = await t7.rawCall('GET', '/api/dev/mail', { host: hostHeader });
+          assert.equal(r.status, 404, hostHeader);
+          assert.deepEqual(r.data, { error: API_NOT_FOUND_MESSAGE });
+        }
+        assert.equal((await t7.rawCall('GET', '/api/dev/mail', { host: `localhost:${t7.port}` })).status, 200);
+        assert.equal((await t7.rawCall('GET', '/api/dev/mail', { host: `[::1]:${t7.port}` })).status, 200);
+
+        emailServiceOff();
+        assert.equal(plain.email.transport(), 'none');
+        assert.equal(plain.email.devOutbox, null);
+        const r = await plain.call('GET', '/api/dev/mail', { collect: false });
+        assert.equal(r.status, 404);
+        assert.equal((await plain.call('GET', '/api/auth/capabilities')).data.emailServiceConfigured, false);
+      } finally {
+        await t7.close();
+        await plain.close();
+      }
+    });
+
+    it('dev-outbox KHÔNG BAO GIỜ hoạt động trên production / staging / Vercel, kể cả khi EMAIL_TRANSPORT=dev-outbox và allowDevOutbox', async () => {
+      const cases: Record<string, string>[] = [
+        { NODE_ENV: 'production' },
+        { APP_ENV: 'production' },
+        { APP_ENV: 'staging' },
+        { VERCEL: '1' },
+        { VERCEL_ENV: 'preview' },
+        { VERCEL_ENV: 'production' },
+      ];
+      const t7 = await startT7App({ allowDevOutbox: true });
+      const vercel = await startT7App({ allowDevOutbox: true, clientIpSource: 'vercel' });
+      try {
+        for (const extra of cases) {
+          devOutboxEnv();
+          emailServiceOff();
+          Object.assign(process.env, extra);
+          assert.equal(t7.email.transport(), 'none', JSON.stringify(extra));
+          assert.equal((await t7.call('GET', '/api/dev/mail', { collect: false })).status, 404, JSON.stringify(extra));
+          assert.equal((await t7.call('GET', '/api/auth/capabilities')).data.emailServiceConfigured, false, JSON.stringify(extra));
+          emailServiceOn();
+          assert.equal(t7.email.transport(), 'resend', 'có RESEND_API_KEY thì dùng Resend thật như trước');
+          for (const k of Object.keys(extra)) delete process.env[k];
+        }
+        devOutboxEnv();
+        assert.equal((await vercel.call('GET', '/api/dev/mail', { collect: false })).status, 404, 'chế độ Vercel không bao giờ mở hộp thư giả lập');
+      } finally {
+        await t7.close();
+        await vercel.close();
+      }
+    });
+
+    // ---------------------------------------------------------------- requireVerifiedEmail
+    it('requireVerifiedEmail (chưa gắn vào route nào): 401 khi chưa đăng nhập; 403 khi chưa xác minh (bỏ qua dữ liệu client tự khai); qua được sau khi xác minh', async () => {
+      emailServiceOn();
+      const sessions = createSessionManager(store);
+      const guardApp = express();
+      guardApp.use(express.json());
+      guardApp.post('/guarded', createRequireVerifiedEmail(sessions), (_req, res) => {
+        res.json({ ok: true, userId: verifiedAuthOf(res)?.user.id });
+      });
+      const srv = await new Promise<Server>((resolve) => { const s = guardApp.listen(0, '127.0.0.1', () => resolve(s)); });
+      const url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/guarded`;
+      const post = async (cookie?: string, body: unknown = {}, headers: Record<string, string> = {}) => {
+        const res = await realFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}), ...headers }, body: JSON.stringify(body) });
+        return { status: res.status, data: await res.json() as any };
+      };
+      try {
+        const anon = await post();
+        assert.equal(anon.status, 401);
+        assert.deepEqual(anon.data, { error: LOGIN_REQUIRED_MESSAGE });
+        const u = await registerUser();
+        const token = tokenFrom(lastEmailTo(u.email), '/verify-email');
+        const unverified = await post(u.cookie, { emailVerified: true, user: { emailVerified: true } }, { 'X-Email-Verified': 'true' });
+        assert.equal(unverified.status, 403);
+        assert.deepEqual(unverified.data, { error: EMAIL_VERIFICATION_REQUIRED_MESSAGE, emailVerificationRequired: true });
+        assert.equal((await api('POST', '/api/auth/verify-email', { body: { token } })).status, 200);
+        const ok = await post(u.cookie);
+        assert.equal(ok.status, 200);
+        assert.deepEqual(ok.data, { ok: true, userId: u.id });
+        // Trạng thái đọc lại từ database mỗi request: thay đổi trong DB có hiệu lực ngay.
+        await sql('UPDATE users SET email_verified = FALSE WHERE id = $1', [u.id]);
+        assert.equal((await post(u.cookie)).status, 403);
+        await api('POST', '/api/auth/logout', { cookie: u.cookie });
+        assert.equal((await post(u.cookie)).status, 401);
+      } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    });
+
+    it('người dùng CHƯA xác minh email vẫn dùng được các chức năng hiện có (hồ sơ, quyền riêng tư, mời Thử thách 3 phút, đổi mật khẩu)', async () => {
+      const u = await registerUser();
+      assert.equal(u.user.emailVerified, false);
+      assert.equal((await api('POST', '/api/profile/complete', { cookie: u.cookie, body: VALID_ONBOARDING })).status, 200);
+      assert.equal((await api('PATCH', '/api/profile', { cookie: u.cookie, body: { ...VALID_ONBOARDING, bio: 'Chưa xác minh vẫn sửa được.' } })).status, 200);
+      assert.equal((await api('PATCH', '/api/account/privacy', { cookie: u.cookie, body: { showInDiscover: true } })).status, 200);
+      const invite = await api('POST', '/api/challenge/invite', { cookie: u.cookie, body: { targetUserId: 'u-demo-target' } });
+      assert.ok(![401, 403].includes(invite.status), invite.text);
+      const pw = 'ChuaXacMinhPass2026';
+      assert.equal((await api('POST', '/api/auth/change-password', { cookie: u.cookie, body: { currentPassword: u.password, newPassword: pw, confirmNewPassword: pw } })).status, 200);
+      assert.equal((await me(u.cookie)).data.user.emailVerified, false);
+    });
+
+    it('không phản hồi / dòng log nào chứa RESEND_API_KEY, token trong email (kể cả hộp thư giả lập), hay liên kết email', async () => {
+      const tokens = new Set<string>();
+      for (const mail of outbox) for (const m of mail.text.matchAll(/token=([0-9a-f]{64})/g)) tokens.add(m[1]);
+      assert.ok(tokens.size > 20, `${tokens.size} token`);
+      for (const line of logLines) {
+        assert.ok(!line.includes('re_contract_test_fake_key'), line);
+        assert.ok(!/verify-email\?token|reset-password\?token/.test(line), line);
+        for (const t of tokens) assert.ok(!line.includes(t), line);
+      }
+      for (const { where, text } of collected) {
+        assert.ok(!text.includes('re_contract_test_fake_key'), where);
+        for (const t of tokens) assert.ok(!text.includes(t), where);
+      }
     });
   });
 

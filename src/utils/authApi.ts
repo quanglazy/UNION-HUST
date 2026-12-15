@@ -35,6 +35,14 @@ const PUBLIC_AUTH_ENDPOINTS = [
   '/api/auth/verify-email',
 ];
 
+// D2 (B1-T7): so khớp CHÍNH XÁC đường dẫn (bỏ query). Trước đây dùng startsWith nên
+// '/api/auth/verify-email/resend' (cần đăng nhập) bị nhận nhầm là '/api/auth/verify-email' (công khai)
+// và 401 của nó không phát sự kiện hết phiên.
+export function isPublicAuthEndpoint(url: string): boolean {
+  const path = url.split('?')[0].split('#')[0];
+  return PUBLIC_AUTH_ENDPOINTS.includes(path);
+}
+
 async function apiRequest<T>(
   url: string,
   options: RequestInit = {}
@@ -72,7 +80,7 @@ async function apiRequest<T>(
     if (
       response.status === 401 &&
       typeof window !== 'undefined' &&
-      !PUBLIC_AUTH_ENDPOINTS.some((endpoint) => url.startsWith(endpoint))
+      !isPublicAuthEndpoint(url)
     ) {
       window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
     }

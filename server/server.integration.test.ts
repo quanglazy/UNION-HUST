@@ -13,6 +13,10 @@
  * SameSite=Lax qua server thật, chế độ IP 'vercel' của api/index.ts (K4), và production server.ts với
  * BẢN BUILD THẬT (dist/ của dự án – chạy "bun run build" trước; bỏ qua nếu chưa có dist/).
  *
+ * B1-T7 bổ sung: hộp thư giả lập (EMAIL_TRANSPORT=dev-outbox) qua server.ts dev thật – xác minh email và
+ * đặt lại mật khẩu không cần Resend; production không bao giờ bật hộp thư giả lập; production thiếu
+ * APP_URL (hoặc APP_URL http:// không phải localhost) bị từ chối khởi động.
+ *
  * Mọi máy chủ con chỉ kết nối database kiểm thử dùng riêng (union_hust_test, đã kiểm tra an toàn,
  * xóa sạch và migrate trước khi chạy). Không gửi email (RESEND_API_KEY để trống). Cần "bun run db:up".
  */
@@ -69,17 +73,40 @@ interface RunningServer {
   stop: () => Promise<void>;
 }
 
-/** Chạy server.ts thật trong tiến trình con, chờ tới khi lắng nghe. */
-async function startServerProcess(mode: 'development' | 'production', cwd: string): Promise<RunningServer> {
-  const port = await freePort();
+function childEnv(mode: 'development' | 'production', port: number, extraEnv: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   // Đặt rỗng để giá trị trong .env cục bộ không được nạp (dotenv không ghi đè biến đã có).
-  for (const key of ['APP_ENV', 'NODE_ENV', 'VERCEL', 'VERCEL_ENV', 'TEST_DATABASE_URL', 'RESEND_API_KEY', 'APP_URL']) {
+  for (const key of ['APP_ENV', 'NODE_ENV', 'VERCEL', 'VERCEL_ENV', 'TEST_DATABASE_URL', 'RESEND_API_KEY', 'APP_URL', 'EMAIL_TRANSPORT']) {
     env[key] = '';
   }
   env.DATABASE_URL = databaseUrl;
   env.PORT = String(port);
-  if (mode === 'production') env.NODE_ENV = 'production';
+  if (mode === 'production') {
+    env.NODE_ENV = 'production';
+    // B1-T7: production bắt buộc APP_URL hợp lệ (http loopback được phép khi chạy trên máy).
+    env.APP_URL = `http://127.0.0.1:${port}`;
+  }
+  return { ...env, ...extraEnv };
+}
+
+/** B1-T7: chạy server.ts mà dự kiến KHÔNG khởi động được; trả về mã thoát và output. */
+async function runServerUntilExit(mode: 'development' | 'production', cwd: string, extraEnv: Record<string, string> = {}) {
+  const port = await freePort();
+  const child = spawn(process.execPath, [path.join(PROJECT_ROOT, 'server.ts')], { cwd, env: childEnv(mode, port, extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  child.stdout!.on('data', (d) => { output += d; });
+  child.stderr!.on('data', (d) => { output += d; });
+  const code = await new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`server.ts không thoát trong 30 giây:\n${output}`)); }, 30_000);
+    child.once('exit', (c) => { clearTimeout(timer); resolve(c); });
+  });
+  return { code, output };
+}
+
+/** Chạy server.ts thật trong tiến trình con, chờ tới khi lắng nghe. */
+async function startServerProcess(mode: 'development' | 'production', cwd: string, extraEnv: Record<string, string> = {}): Promise<RunningServer> {
+  const port = await freePort();
+  const env = childEnv(mode, port, extraEnv);
 
   const child: ChildProcess = spawn(process.execPath, [path.join(PROJECT_ROOT, 'server.ts')], {
     cwd,
@@ -402,6 +429,100 @@ describe('server.ts – production với BẢN BUILD THẬT (dist/ của dự á
 });
 
 // ---------------------------------------------------------------------------
+describe('B1-T7 – server.ts chế độ phát triển với hộp thư giả lập (EMAIL_TRANSPORT=dev-outbox)', () => {
+  let server: RunningServer;
+  before(async () => { server = await startServerProcess('development', PROJECT_ROOT, { EMAIL_TRANSPORT: 'dev-outbox' }); });
+  after(async () => { await server?.stop(); });
+
+  it('xác minh email + quên/đặt lại mật khẩu trên localhost không cần Resend: liên kết lấy từ /api/dev/mail; log không chứa token', async () => {
+    const base = server.baseUrl;
+    for (let i = 0; i < 40 && !server.output().includes('[email] EMAIL_TRANSPORT=dev-outbox'); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.match(server.output(), /\[email\] EMAIL_TRANSPORT=dev-outbox: email KHÔNG được gửi ra ngoài/);
+    assert.equal((await call(base, 'GET', '/api/auth/capabilities')).data.emailServiceConfigured, true);
+
+    await testDb.client.query('DELETE FROM auth_rate_limits');
+    const email = 'hop.thu.gia.lap@sis.hust.edu.vn';
+    const reg = await call(base, 'POST', '/api/auth/register', { body: { email, password: PASSWORD, confirmPassword: PASSWORD } });
+    assert.equal(reg.status, 201, reg.text);
+    assert.equal(reg.data.verificationEmailSent, true);
+    assert.equal(reg.data.user.emailVerified, false);
+
+    const box = await call(base, 'GET', `/api/dev/mail?to=${encodeURIComponent(email)}`, { accept: 'application/json' });
+    assert.equal(box.status, 200, box.text);
+    const verifyLink = new URL(box.data.messages[0].links[0]);
+    assert.equal(verifyLink.origin, base, 'không có APP_URL: liên kết dùng đúng host loopback của request');
+    assert.equal(verifyLink.pathname, '/verify-email');
+    const verifyToken = verifyLink.searchParams.get('token')!;
+    // Trang /verify-email?token=… mở trực tiếp được (SPA).
+    assert.equal((await call(base, 'GET', `${verifyLink.pathname}${verifyLink.search}`, { accept: 'text/html' })).status, 200);
+    const verified = await call(base, 'POST', '/api/auth/verify-email', { body: { token: verifyToken } });
+    assert.equal(verified.status, 200, verified.text);
+    assert.equal((await call(base, 'GET', '/api/auth/me', { cookie: reg.cookie })).data.user.emailVerified, true);
+
+    const forgot = await call(base, 'POST', '/api/auth/forgot-password', { body: { email } });
+    assert.equal(forgot.status, 200);
+    const box2 = await call(base, 'GET', `/api/dev/mail?to=${encodeURIComponent(email)}`, { accept: 'application/json' });
+    const resetLink = new URL(box2.data.messages[0].links[0]);
+    assert.equal(resetLink.pathname, '/reset-password');
+    const reset = await call(base, 'POST', '/api/auth/reset-password', {
+      body: { token: resetLink.searchParams.get('token'), newPassword: NEW_PASSWORD, confirmNewPassword: NEW_PASSWORD },
+    });
+    assert.equal(reset.status, 200, reset.text);
+    assert.equal((await call(base, 'GET', '/api/auth/me', { cookie: reg.cookie })).data.authenticated, false, 'đặt lại mật khẩu hủy mọi phiên');
+    assert.equal((await call(base, 'POST', '/api/auth/login', { body: { email, password: NEW_PASSWORD } })).status, 200);
+
+    const output = server.output();
+    assert.match(output, /\[http\] GET \/api\/dev\/mail 200/);
+    assert.match(output, /\[email\] dev-outbox: đã lưu một email/);
+    for (const secret of [verifyToken, resetLink.searchParams.get('token')!, email, PASSWORD, NEW_PASSWORD]) {
+      assert.ok(!output.includes(secret), 'log máy chủ chứa token/email/mật khẩu');
+    }
+  });
+});
+
+describe('B1-T7 – server.ts production: hộp thư giả lập không bao giờ bật; APP_URL bắt buộc', () => {
+  let workDir = '';
+  before(() => {
+    workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'union-hust-prod-t7-'));
+    fs.mkdirSync(path.join(workDir, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(workDir, 'dist', 'index.html'), '<!doctype html><html><body><div id="root"></div></body></html>');
+  });
+  after(() => {
+    if (workDir) fs.rmSync(workDir, { recursive: true, force: true });
+  });
+
+  it('EMAIL_TRANSPORT=dev-outbox trên production: /api/dev/mail → 404, email vẫn "chưa cấu hình" (không giả lập), có cảnh báo', async () => {
+    const server = await startServerProcess('production', workDir, { EMAIL_TRANSPORT: 'dev-outbox' });
+    try {
+      const r = await call(server.baseUrl, 'GET', '/api/dev/mail', { accept: 'application/json' });
+      assert.equal(r.status, 404);
+      assert.deepEqual(r.data, { error: API_NOT_FOUND_MESSAGE });
+      assert.equal((await call(server.baseUrl, 'GET', '/api/auth/capabilities')).data.emailServiceConfigured, false);
+      await testDb.client.query('DELETE FROM auth_rate_limits');
+      const forgot = await call(server.baseUrl, 'POST', '/api/auth/forgot-password', { body: { email: 'khong.gia.lap@sis.hust.edu.vn' } });
+      assert.equal(forgot.status, 503);
+      assert.match(server.output(), /EMAIL_TRANSPORT="dev-outbox" bị bỏ qua trên môi trường production/);
+      assert.ok(!server.output().includes('/api/dev/mail (chỉ từ chính máy này)'));
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('production thiếu APP_URL → server.ts từ chối khởi động với thông báo rõ ràng (mã thoát 1)', async () => {
+    const result = await runServerUntilExit('production', workDir, { APP_URL: '' });
+    assert.equal(result.code, 1);
+    assert.match(result.output, /Production bắt buộc cấu hình APP_URL/);
+    assert.ok(!result.output.includes('listening on'));
+  });
+
+  it('production với APP_URL http:// không phải localhost → từ chối khởi động', async () => {
+    const result = await runServerUntilExit('production', workDir, { APP_URL: 'http://union-hust.example.com' });
+    assert.equal(result.code, 1);
+    assert.match(result.output, /APP_URL trên production phải dùng https:\/\//);
+  });
+});
+
+// ---------------------------------------------------------------------------
 describe('api/index.ts – handler của Vercel', () => {
   let srv: http.Server;
   let base = '';
@@ -472,6 +593,33 @@ describe('api/index.ts – handler của Vercel', () => {
       assertApiSecurityHeaders(blocked.headers, 'vercel 429', true);
     } finally {
       console.log = original;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('B1-T7 – api/index.ts (Vercel) không bao giờ mở hộp thư giả lập', () => {
+  it('EMAIL_TRANSPORT=dev-outbox trong môi trường development vẫn không có /api/dev/mail (404) trên handler Vercel', async () => {
+    const saved = { EMAIL_TRANSPORT: process.env.EMAIL_TRANSPORT, DATABASE_URL: process.env.DATABASE_URL, APP_ENV: process.env.APP_ENV };
+    process.env.EMAIL_TRANSPORT = 'dev-outbox';
+    process.env.APP_ENV = 'development';
+    process.env.DATABASE_URL = databaseUrl;
+    const { default: handler } = await import('../api/index.ts');
+    const srv = http.createServer((req, res) => { void handler(req, res); });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const original = console.log;
+    console.log = () => {};
+    try {
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const r = await call(base, 'GET', '/api/dev/mail', { accept: 'application/json' });
+      assert.equal(r.status, 404);
+      assert.deepEqual(r.data, { error: API_NOT_FOUND_MESSAGE });
+    } finally {
+      console.log = original;
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
     }
   });
 });

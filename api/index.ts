@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Express } from 'express';
-import { EnvConfigError, loadServerEnv } from '../server/config/env.ts';
+import { assertAppStartupEnv, EnvConfigError, loadServerEnv } from '../server/config/env.ts';
 import { createApp } from '../server/createApp.ts';
 import {
   DatabaseConfigError,
@@ -42,14 +42,17 @@ async function getApp(): Promise<Express> {
   if (!appPromise) {
     appPromise = Promise.resolve()
       .then(() => {
-        const { warnings } = loadServerEnv();
+        const { env, warnings } = loadServerEnv();
         for (const warning of warnings) {
           console.warn(`[env] Cảnh báo: ${warning}`);
         }
+        // B1-T7: production bắt buộc APP_URL hợp lệ ⇒ thiếu thì trả 503 (chi tiết chỉ ở log máy chủ).
+        assertAppStartupEnv(env);
       })
       // K4 (B1-T6): handler này CHỈ chạy sau hạ tầng proxy của Vercel ⇒ IP client lấy từ header do
       // Vercel đặt/ghi đè (x-vercel-forwarded-for, x-real-ip). Xem server/lib/request.ts.
-      .then(() => createApp({ clientIpSource: 'vercel', hsts: true }))
+      // B1-T7: KHÔNG BAO GIỜ bật hộp thư giả lập (dev-outbox) trên Vercel.
+      .then(() => createApp({ clientIpSource: 'vercel', hsts: true, allowDevOutbox: false }))
       .then(({ app }) => app)
       .catch((err) => {
         // Không giữ lỗi khởi tạo vĩnh viễn: request sau sẽ thử khởi tạo lại

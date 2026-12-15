@@ -1,33 +1,38 @@
 # Quy ước API – UNION HUST
 
-> Phạm vi: B1-T4, cập nhật B1-T5 và B1-T6. Áp dụng cho API hiện có và là chuẩn cho API mới ở B2–B9.
+> Phạm vi: B1-T4, cập nhật B1-T5, B1-T6 và B1-T7. Áp dụng cho API hiện có và là chuẩn cho API mới ở B2–B9.
 > Danh sách endpoint và hợp đồng chi tiết: `docs/API_CONTRACT.md`. Kiểm thử: `server/api.contract.test.ts` (qua `createApp`), `server/server.integration.test.ts` (qua `server.ts` dev/production và `api/index.ts`).
 > Mục đánh dấu **(hiện tại)** mô tả hành vi đang có; mục **(chuẩn cho API mới)** là quy ước đề xuất, chưa áp dụng lên API cũ để không đổi hợp đồng Frontend đang dùng.
 
-## 0. Tổ chức mã nguồn Backend (B1-T5, bổ sung B1-T6)
+## 0. Tổ chức mã nguồn Backend (B1-T5, bổ sung B1-T6, B1-T7)
 
 ```
 server.ts                    điểm khởi chạy cục bộ/tự host: Vite (dev) hoặc dist/ (production) SAU các route /api;
-                             security header cho trang giao diện; IP client = địa chỉ socket
-api/index.ts                 điểm khởi chạy Vercel (vercel.json chuyển /api/* vào đây); IP client = header do Vercel ghi đè
+                             security header cho trang giao diện; IP client = địa chỉ socket;
+                             ngoài production cho phép hộp thư giả lập (allowDevOutbox, B1-T7)
+api/index.ts                 điểm khởi chạy Vercel (vercel.json chuyển /api/* vào đây); IP client = header do Vercel ghi đè;
+                             không bao giờ có hộp thư giả lập
 server/
   createApp.ts               lắp ráp: security header /api → request log → express.json → các router → 404 /api → xử lý lỗi
   routes/                    một file mỗi nhóm chức năng, đường dẫn viết đầy đủ (/api/...)
     auth.ts  account.ts  profile.ts  challenge.ts  health.ts  deps.ts (phụ thuộc dùng chung)
+    devMail.ts               GET /api/dev/mail – hộp thư giả lập cho developer (B1-T7, chỉ localhost)
   middleware/
     csrf.ts                  chống CSRF cho route thay đổi dữ liệu
     securityHeaders.ts       helmet: header chặt cho /api, CSP report-only cho trang giao diện (B1-T6)
     requestLog.ts            request ID + log truy cập (che đoạn đường dẫn giống token/email)
     errorHandler.ts          404 /api + xử lý lỗi thống nhất (400/413/415/503/500)
+    requireVerifiedEmail.ts  chặn người chưa xác minh email (B1-T7) – CHƯA gắn vào route nào
   lib/                       hàm thuần dùng chung
     credentials.ts  session.ts  profileRules.ts  publicAccount.ts  request.ts (IP/host tin cậy – K4)
   db.ts                      AccountStore (PostgreSQL); B1-T6 thêm 3 thao tác nguyên tử (K6)
   database/                  kết nối, migration, kiểm tra schema, lỗi database
-  email.ts  config/env.ts
+  email.ts                   EmailService: Resend / hộp thư giả lập (dev-outbox) / chưa cấu hình (B1-T7)
+  config/env.ts              đọc + kiểm tra biến môi trường; assertAppStartupEnv (APP_URL bắt buộc ở production)
 ```
 
 - Route mới: thêm vào file nhóm tương ứng trong `server/routes/` (hoặc tạo file nhóm mới và gắn vào `createApp.ts` **trước** dòng `app.use('/api', apiNotFound)`).
-- Route nhận phụ thuộc qua tham số (`{ store, sessions }`), không dùng biến toàn cục.
+- Route nhận phụ thuộc qua tham số (`{ store, sessions, email }`), không dùng biến toàn cục.
 - Không đặt logic nghiệp vụ trong `createApp.ts`.
 
 ## 1. Đường dẫn và method
@@ -64,13 +69,17 @@ Header tùy chỉnh buộc trình duyệt gửi preflight khi khác nguồn, và
 - Nghiệp vụ nhiều bước trên mật khẩu/token (đổi mật khẩu, đặt lại mật khẩu, xác minh email) chạy trong **một transaction** và kiểm tra lại điều kiện (token chưa dùng/chưa hết hạn, phiên còn hiệu lực, mật khẩu chưa bị đổi) **bên trong** transaction (B1-T6, K6). Thứ tự khóa thống nhất: dòng `users` (`FOR UPDATE`) trước, rồi `auth_tokens`/`sessions`. Băm mật khẩu (scrypt) chạy **trước** transaction để không giữ khóa lâu. API mới có nhiều bước ghi phải theo cùng quy ước.
 - Không phải route nào cũng cần phiên. Route **công khai** thay đổi dữ liệu (`register`, `login`, `logout`, `forgot-password`, `reset-password`, `verify-email`) không cần cookie nhưng **vẫn bắt buộc** header chống CSRF. Bảng phân loại: `API_CONTRACT.md` mục 1.
 - Route cần đăng nhập trả `401 { error }` khi không có phiên hợp lệ. Riêng `GET /api/auth/me` luôn trả `200` với `authenticated: true|false`.
-- Frontend: `401` từ route **không** thuộc danh sách công khai ⇒ phát sự kiện `union:session-expired` ⇒ về `/login` kèm thông báo hết phiên. Vì vậy **lỗi nghiệp vụ của người đã đăng nhập không được dùng `401`** (ví dụ sai mật khẩu hiện tại khi đổi mật khẩu trả `400`).
+- Frontend: `401` từ route **không** thuộc danh sách công khai (so khớp **chính xác** đường dẫn – `isPublicAuthEndpoint`, sửa D2 ở B1-T7) ⇒ phát sự kiện `union:session-expired` ⇒ về `/login` kèm thông báo hết phiên. Vì vậy **lỗi nghiệp vụ của người đã đăng nhập không được dùng `401`** (ví dụ sai mật khẩu hiện tại khi đổi mật khẩu trả `400`).
 
 ## 5. Phân quyền
 
 - Người dùng chỉ đọc/sửa dữ liệu của chính mình. Truy cập tài khoản khác ⇒ `403` với **cùng** thông báo, dù id có tồn tại hay không (không cho dò id).
 - Chưa có endpoint nào trả dữ liệu người dùng khác. Khi có (B2+), dữ liệu công khai phải tôn trọng `privacy` (ẩn email nếu `showEmailOnProfile = false`, ẩn khỏi Khám phá nếu `showInDiscover = false`…).
 - Tính năng xã hội **không** bị khóa khi chưa xác minh email (quyết định đã duyệt).
+- `requireVerifiedEmail` (B1-T7, `server/middleware/requireVerifiedEmail.ts`) – **chuẩn cho API mới khi có quyết định khóa** (hiện **chưa** gắn vào route nào):
+  - Đọc phiên từ cookie → bảng `sessions` → dòng `users` **từ PostgreSQL ở mỗi request**; không tin giá trị nào client gửi (body, header, trạng thái trình duyệt).
+  - Chưa đăng nhập ⇒ `401 { error }`; chưa xác minh ⇒ `403 { error, emailVerificationRequired: true }` (không dùng `401` để Frontend không tự đăng xuất); đã xác minh ⇒ `res.locals.auth` (đọc bằng `verifiedAuthOf(res)`).
+  - Đặt **sau** `verifyMutationCsrf`: `router.post('/api/...', verifyMutationCsrf, requireVerifiedEmail, handler)`.
 
 ## 6. Response thành công
 
@@ -113,14 +122,28 @@ Từ B1-T5 (K1–K3 đã sửa): JSON sai định dạng ⇒ `400`; body quá l�
 - **IP client tin cậy (B1-T6, K4)** – `server/lib/request.ts`. Nguồn IP do **điểm khởi chạy** quyết định, không do biến môi trường (biến `VERCEL` chỉ có khi project bật "Enable access to System Environment Variables"):
   - `server.ts` (local, tự host) – mặc định của `createApp`: IP = địa chỉ socket TCP (chuẩn hóa `::ffff:a.b.c.d` → `a.b.c.d`). Bỏ qua `X-Forwarded-For`, `X-Real-IP`, `X-Vercel-Forwarded-For`, `Forwarded`. Express `trust proxy` tắt. Nếu sau này đặt `server.ts` sau reverse proxy, phải bổ sung cấu hình proxy tin cậy (hiện mọi người dùng sẽ chung IP của proxy).
   - `api/index.ts` (Vercel) – `createApp({ clientIpSource: 'vercel' })`: IP = `x-vercel-forwarded-for`, dự phòng `x-real-ip`. Theo tài liệu Vercel (https://vercel.com/docs/headers/request-headers), Vercel ghi đè `X-Forwarded-For` "to prevent IP spoofing"; hai header trên "identical to the x-forwarded-for header". Nhiều giá trị ⇒ chỉ lấy mục **cuối** (do proxy ghi). Thiếu hoặc không phải IP hợp lệ ⇒ dùng địa chỉ socket – mọi request như vậy chung **một** nhóm (chặt hơn, không bao giờ lỏng hơn). `trust proxy` = 1.
+- Gửi email (B1-T7): xác minh – 3 lần / tài khoản / 15 phút (`verify-resend:<userId>`, trả `429`); đặt lại mật khẩu – 5 yêu cầu / IP / 15 phút (`forgot:<ip>`, trả `429`) **và** 3 email / tài khoản / 15 phút (`forgot-account:<userId>`, vượt giới hạn **không** trả `429` mà phản hồi `200` như thường, chỉ không gửi thư – để không lộ tài khoản tồn tại).
 - Dọn dữ liệu hết hạn (B1-T6): khi tạo phiên (đăng ký/đăng nhập) xóa phiên hết hạn, token email hết hạn, và dòng `auth_rate_limits` không bị chặn có cửa sổ bắt đầu quá 24 giờ (`RATE_LIMIT_ROW_RETENTION_MS`, phải ≥ cửa sổ dài nhất). Không có worker/lịch chạy.
 
 ## 9. Không làm lộ thông tin
 
 - Không phân biệt "email chưa đăng ký" và "sai mật khẩu" khi đăng nhập (cùng `401`, cùng thông báo, **cùng thời gian xử lý** – email chưa đăng ký vẫn chạy scrypt với hash giả, B1-T6/K5).
-- Quên mật khẩu trả cùng phản hồi dù email có đăng ký hay không (lưu ý: thời gian xử lý còn khác nhau khi đã cấu hình email – `API_CONTRACT.md` mục 4, R1).
-- Liên kết trong email dựng từ `APP_URL`; nếu không đặt, từ host tin cậy của request (local: `Host`; Vercel: header do Vercel đặt) – không dùng `X-Forwarded-Host` do client gửi (B1-T6). Production nên đặt `APP_URL`.
-- Không trả hash/salt mật khẩu, token (kể cả dạng hash). Token email chỉ nằm trong liên kết gửi tới hộp thư; token phiên chỉ nằm trong cookie `HttpOnly`.
+- Quên mật khẩu trả cùng phản hồi dù email có đăng ký hay không, và (B1-T7, R1) **không sớm hơn 1000ms** cho cả hai trường hợp (`DEFAULT_FORGOT_PASSWORD_MIN_RESPONSE_MS` trong `server/routes/auth.ts`; `createApp({ forgotPasswordMinResponseMs })` chỉ dùng cho kiểm thử). Đo với nhà cung cấp mô phỏng trễ 0/150/400ms: chênh trung vị ≤ 1,7ms. **Hạn chế còn lại (R1′):** Resend chậm hơn 1 giây thì chênh lệch lộ ra; xử lý triệt để cần hàng đợi email bền vững – không dùng gửi nền sau khi phản hồi (trên Vercel không bảo đảm hoàn thành).
+- Email chưa đăng ký: không tạo token, không gửi thư (không gửi email "giả").
+- **Liên kết trong email** (B1-T7, `getBaseAppUrl` trong `server/lib/request.ts`) – chỉ từ nguồn tin cậy:
+  1. `APP_URL` hợp lệ: URL gốc `http(s)://tên-miền[:cổng]` (không đường dẫn con/query/fragment/thông tin đăng nhập). **Bắt buộc ở production** và phải là `https://` (trừ localhost): thiếu/sai ⇒ `server.ts` từ chối khởi động, `api/index.ts` trả `503` (`assertAppStartupEnv`). Công cụ `db:*` không cần `APP_URL`.
+  2. Vercel không đặt `APP_URL` (preview/staging): host + proto do Vercel đặt.
+  3. Local không đặt `APP_URL`: header `Host` chỉ được dùng khi là `localhost`/`127.0.0.1`/`[::1]`; ngược lại `http://localhost:<cổng server>`. Không bao giờ dùng `Host`/`X-Forwarded-Host` tùy ý do client gửi.
+- Không trả hash/salt mật khẩu, token (kể cả dạng hash). Token email chỉ nằm trong liên kết gửi tới hộp thư (và hộp thư giả lập trên máy phát triển); token phiên chỉ nằm trong cookie `HttpOnly`. Database chỉ lưu SHA-256 của token.
+- **Gửi email** (B1-T7, `server/email.ts`): Resend thật khi có `RESEND_API_KEY` (giới hạn chờ 10 giây). Chưa cấu hình ⇒ báo trung thực (`503` / `verificationEmailSent: false`), không giả lập thành công. Log chỉ ghi loại lỗi / mã trạng thái – không ghi API key, người nhận, nội dung, liên kết.
+- **Kiểm thử email trên máy phát triển – hộp thư giả lập** (`EMAIL_TRANSPORT="dev-outbox"`):
+  1. Trong `.env`: `EMAIL_TRANSPORT="dev-outbox"`, `APP_URL="http://localhost:3000"` (`RESEND_API_KEY` để trống hoặc giữ nguyên – dev-outbox bật tường minh được ưu tiên, **không** gửi email thật).
+  2. `bun run dev`. Dòng log `[email] EMAIL_TRANSPORT=dev-outbox: …` xác nhận đã bật.
+  3. Đăng ký / bấm "Gửi lại email xác minh" ở Cài đặt / "Quên mật khẩu".
+  4. Mở `http://localhost:3000/api/dev/mail` **trên chính máy đó** (trang HTML, mới nhất ở trên) và bấm liên kết; hoặc `curl -H "Accept: application/json" "http://localhost:3000/api/dev/mail?to=<email>"`.
+  5. Thư nằm trong bộ nhớ server (tối đa 50 thư, mất khi tắt server).
+  - An toàn: chỉ bật khi đủ mọi điều kiện ở `API_CONTRACT.md` mục 3.10a; production/staging/Vercel bỏ qua `EMAIL_TRANSPORT=dev-outbox` (cảnh báo khi khởi động) và `/api/dev/mail` luôn `404`. Máy khác trong mạng LAN không đọc được (kiểm tra địa chỉ socket + `Host`, chống DNS rebinding).
+  - Lưu ý: trang `/verify-email` hiện báo lỗi dù xác minh thành công (lỗi Frontend F1, `API_CONTRACT.md` mục 4) – kiểm tra kết quả ở trang Cài đặt sau khi tải lại.
 
 ## 10. Request ID và log (B1-T5)
 

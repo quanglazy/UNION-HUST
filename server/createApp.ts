@@ -11,12 +11,14 @@
  *   routes/profile.ts          – /api/profile/*
  *   routes/challenge.ts        – /api/challenge/*
  *   routes/health.ts           – /api/health
+ *   routes/devMail.ts          – /api/dev/mail: hộp thư giả lập cho developer (B1-T7), CHỈ khi allowDevOutbox
  *   middleware/errorHandler.ts – /api không tồn tại → 404 JSON; xử lý lỗi thống nhất
  *
  * Hợp đồng API: docs/API_CONTRACT.md. Quy ước: docs/API_CONVENTIONS.md.
  */
 import express, { type Express } from 'express';
 import { type AccountStore, createAccountStore } from './db.ts';
+import { type EmailService, createEmailService } from './email.ts';
 import { type ClientIpSource, configureClientIpSource } from './lib/request.ts';
 import { createSessionManager } from './lib/session.ts';
 import { apiNotFound, createErrorHandler } from './middleware/errorHandler.ts';
@@ -25,6 +27,7 @@ import { createApiSecurityHeaders } from './middleware/securityHeaders.ts';
 import { createAccountRouter } from './routes/account.ts';
 import { createAuthRouter } from './routes/auth.ts';
 import { createChallengeRouter } from './routes/challenge.ts';
+import { createDevMailRouter } from './routes/devMail.ts';
 import { createHealthRouter } from './routes/health.ts';
 import { createProfileRouter } from './routes/profile.ts';
 
@@ -38,6 +41,7 @@ export {
 export { SESSION_COOKIE_NAME } from './lib/session.ts';
 export type { ApiLogger } from './middleware/requestLog.ts';
 export type { ClientIpSource } from './lib/request.ts';
+export type { EmailService } from './email.ts';
 
 export interface CreateAppOptions {
   store?: AccountStore;
@@ -52,15 +56,27 @@ export interface CreateAppOptions {
   clientIpSource?: ClientIpSource;
   /** Gửi Strict-Transport-Security (production / Vercel). Mặc định tắt. */
   hsts?: boolean;
+  /**
+   * B1-T7: cho phép hộp thư giả lập EMAIL_TRANSPORT="dev-outbox" và route /api/dev/mail.
+   * Mặc định TẮT; chỉ server.ts truyền true khi không phải production. api/index.ts không bao giờ bật.
+   */
+  allowDevOutbox?: boolean;
+  /** B1-T7: dịch vụ email dựng sẵn (kiểm thử). Mặc định createEmailService({ allowDevOutbox, log }). */
+  email?: EmailService;
+  /** B1-T7: thời gian phản hồi tối thiểu của forgot-password (mặc định 1000ms). */
+  forgotPasswordMinResponseMs?: number;
 }
 
 export async function createApp(
   options?: CreateAppOptions
-): Promise<{ app: Express; store: AccountStore }> {
+): Promise<{ app: Express; store: AccountStore; email: EmailService }> {
   const store = options?.store ?? createAccountStore();
   await store.init();
   const log = options?.logger ?? consoleLogger;
   const sessions = createSessionManager(store);
+  const allowDevOutbox = options?.allowDevOutbox === true;
+  const email = options?.email ?? createEmailService({ allowDevOutbox, log });
+  const deps = { store, sessions, email };
 
   const app = express();
   configureClientIpSource(app, options?.clientIpSource ?? 'socket');
@@ -69,10 +85,13 @@ export async function createApp(
   app.use(createRequestLogger(log));
   app.use(express.json({ limit: '700kb' }));
 
-  app.use(createAuthRouter({ store, sessions }));
-  app.use(createAccountRouter({ store, sessions }));
-  app.use(createProfileRouter({ store, sessions }));
-  app.use(createChallengeRouter({ store, sessions }));
+  app.use(
+    createAuthRouter(deps, { forgotPasswordMinResponseMs: options?.forgotPasswordMinResponseMs })
+  );
+  app.use(createAccountRouter(deps));
+  app.use(createProfileRouter(deps));
+  app.use(createChallengeRouter(deps));
+  if (allowDevOutbox) app.use(createDevMailRouter({ email }));
   app.use(createHealthRouter({ store, log, timeoutMs: options?.healthTimeoutMs }));
 
   // K3: mọi request /api không khớp route nào → 404 JSON. Đăng ký TRƯỚC middleware SPA
@@ -80,5 +99,5 @@ export async function createApp(
   app.use('/api', apiNotFound);
   app.use(createErrorHandler(log));
 
-  return { app, store };
+  return { app, store, email };
 }
