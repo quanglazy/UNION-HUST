@@ -114,7 +114,7 @@ export const uploadAvatarApi = (blob: Blob, fileName: string) =>
   apiRequest<{ id: string; url: string }>('/api/photos/avatar', { method: 'PUT', ...imageUpload(blob, fileName) });
 
 export const uploadGalleryPhotoApi = (blob: Blob, fileName: string, clientKey?: string) =>
-  apiRequest<{ photo: ServerPhoto; created: boolean }>('/api/photos/gallery', {
+  apiRequest<{ photo: ServerPhoto | null; created: boolean }>('/api/photos/gallery', {
     method: 'POST',
     ...imageUpload(blob, fileName, clientKey ? { 'X-Client-Key': encodeURIComponent(clientKey) } : {}),
   });

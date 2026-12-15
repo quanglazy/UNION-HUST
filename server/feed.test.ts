@@ -352,6 +352,16 @@ test('B3.2 – Bảng tin, thông báo, ảnh và Ẩn gợi ý giữa các tài
     assert.deepEqual(del.data.gallery.map((p: any) => p.order), [0, 1, 2, 3, 4, 5, 6], 'đánh số lại liên tục');
     assert.equal((await bytes(A, g3.data.photo.url)).status, 404, 'ảnh đã xóa');
 
+    // ===== B4: ảnh đã xóa không bị khôi phục từ IndexedDB cũ (cùng khóa client) =====
+    assert.equal((await call('DELETE', `/api/photos/gallery/${g1.data.photo.id}`, { as: A })).status, 200);
+    const resurrect = await call('POST', '/api/photos/gallery', { as: A, raw: JPEG, extra: { 'X-Client-Key': 'real:A::gal::1' } });
+    assert.equal(resurrect.status, 200);
+    assert.equal(resurrect.data.created, false);
+    assert.equal(resurrect.data.photo, null);
+    assert.ok(!(await call('GET', '/api/photos/mine', { as: A })).data.gallery.some((p: any) => p.clientKey === 'real:A::gal::1'), 'ảnh đã xóa không quay lại');
+    const other = await call('POST', '/api/photos/gallery', { as: B, raw: JPEG, extra: { 'X-Client-Key': 'real:A::gal::1' } });
+    assert.equal(other.status, 201, 'dấu vết xóa chỉ áp dụng cho đúng chủ ảnh');
+
     // ===== Xóa tài khoản dữ liệu (CASCADE) không để lại ảnh mồ côi =====
     await pool.query('DELETE FROM users WHERE id = $1', [C.id]);
     assert.equal((await pool.query('SELECT COUNT(*) AS n FROM user_photos WHERE user_id = $1', [C.id])).rows[0].n, '0');

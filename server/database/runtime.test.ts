@@ -464,22 +464,26 @@ describe('PostgreSQL runtime trên database kiểm thử', () => {
 
     await resetAndMigrate(1);
     await expectSchemaError(
-      /Còn 4 migration chưa chạy: 20261214180100000_sessions-expires-at-index, 20261215090000000_social-foundation, 20261215150000000_interaction-foundation, 20261216090000000_feed-and-media/
+      /Còn 5 migration chưa chạy: 20261214180100000_sessions-expires-at-index, 20261215090000000_social-foundation, 20261215150000000_interaction-foundation, 20261216090000000_feed-and-media, 20261217090000000_photo-tombstones/
     );
 
     // B2: thiếu migration xã hội (và tương tác, chạy sau nó).
     await resetAndMigrate(2);
     await expectSchemaError(
-      /Còn 3 migration chưa chạy: 20261215090000000_social-foundation, 20261215150000000_interaction-foundation, 20261216090000000_feed-and-media/
+      /Còn 4 migration chưa chạy: 20261215090000000_social-foundation, 20261215150000000_interaction-foundation, 20261216090000000_feed-and-media, 20261217090000000_photo-tombstones/
     );
 
     // B3.1: thiếu riêng migration tương tác.
     await resetAndMigrate(3);
-    await expectSchemaError(/Còn 2 migration chưa chạy: 20261215150000000_interaction-foundation, 20261216090000000_feed-and-media/);
+    await expectSchemaError(/Còn 3 migration chưa chạy: 20261215150000000_interaction-foundation, 20261216090000000_feed-and-media, 20261217090000000_photo-tombstones/);
 
     // B3.2: thiếu riêng migration Bảng tin / ảnh.
     await resetAndMigrate(4);
-    await expectSchemaError(/Còn 1 migration chưa chạy: 20261216090000000_feed-and-media/);
+    await expectSchemaError(/Còn 2 migration chưa chạy: 20261216090000000_feed-and-media, 20261217090000000_photo-tombstones/);
+
+    // B4: thiếu riêng migration dấu vết ảnh đã xóa.
+    await resetAndMigrate(5);
+    await expectSchemaError(/Còn 1 migration chưa chạy: 20261217090000000_photo-tombstones/);
 
     await resetAndMigrate();
     await testDb.client.query(`INSERT INTO pgmigrations (name, run_on) VALUES ('29991231000000000_from-the-future', NOW())`);
@@ -720,11 +724,11 @@ describe('PostgreSQL runtime trên database kiểm thử', () => {
     }
   });
 
-  test('5 migration hiện tại khớp đúng tên đã ghi trong pgmigrations', async () => {
+  test('6 migration hiện tại khớp đúng tên đã ghi trong pgmigrations', async () => {
     await resetAndMigrate();
     const res = await testDb.client.query<{ name: string }>('SELECT name FROM pgmigrations ORDER BY id');
     assert.deepEqual(res.rows.map((r) => r.name), [...MIGRATION_MANIFEST]);
-    assert.equal(MIGRATION_MANIFEST.length, 5);
+    assert.equal(MIGRATION_MANIFEST.length, 6);
   });
 
   test('api/index.ts (Vercel): lỗi cấu hình trả 503 chung, request sau tự khởi tạo lại khi đã sửa', async () => {

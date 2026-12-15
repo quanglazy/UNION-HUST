@@ -197,12 +197,15 @@ export class MediaStore {
     data: unknown,
     meta: { fileName?: string; clientKey?: string },
     now = Date.now()
-  ): Promise<{ photo: PhotoItemDto; created: boolean }> {
+  ): Promise<{ photo: PhotoItemDto | null; created: boolean }> {
     const { buf, mime } = this.validateImage(data, MAX_GALLERY_PHOTO_BYTES);
     const clientKey = meta.clientKey && meta.clientKey.length <= 200 ? meta.clientKey : undefined;
     return this.tx(async (c) => {
       await c.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
       if (clientKey) {
+        // Ảnh cũ đã bị người dùng xóa trên server: không khôi phục từ IndexedDB.
+        const gone = await c.query('SELECT 1 FROM deleted_photo_keys WHERE user_id = $1 AND client_key = $2', [userId, clientKey]);
+        if (gone.rows.length > 0) return { photo: null, created: false };
         const dup = await c.query<PhotoRow>(
           `SELECT id, file_name, mime_type, size_bytes, sort_order, created_at, client_key FROM user_photos
             WHERE user_id = $1 AND client_key = $2`,
@@ -251,8 +254,18 @@ export class MediaStore {
   async deleteGalleryPhoto(userId: string, photoId: string): Promise<void> {
     await this.tx(async (c) => {
       await c.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [userId]);
-      const res = await c.query("DELETE FROM user_photos WHERE id = $1 AND user_id = $2 AND role = 'gallery'", [photoId, userId]);
+      const res = await c.query<{ client_key: string | null }>(
+        "DELETE FROM user_photos WHERE id = $1 AND user_id = $2 AND role = 'gallery' RETURNING client_key",
+        [photoId, userId]
+      );
       if ((res.rowCount ?? 0) === 0) throw NOT_FOUND();
+      const key = res.rows[0].client_key;
+      if (key) {
+        await c.query(
+          'INSERT INTO deleted_photo_keys (user_id, client_key, deleted_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+          [userId, key, Date.now()]
+        );
+      }
       // Đánh số lại liên tục (0..n-1) như thư viện cục bộ trước đây.
       await c.query(
         `UPDATE user_photos p SET sort_order = r.rn FROM (

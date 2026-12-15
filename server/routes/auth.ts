@@ -589,10 +589,9 @@ export function createAuthRouter(
           return;
         }
 
-        res.json({
-          ok: true,
-          user: verified.user ? toPublicAccount(verified.user) : null,
-        });
+        // B4 (L4): người gọi có thể chưa đăng nhập ⇒ không trả thông tin tài khoản; giao diện tự đọc lại
+        // trạng thái qua /api/auth/me khi có phiên.
+        res.json({ ok: true });
       } catch (err) {
         next(err);
       }

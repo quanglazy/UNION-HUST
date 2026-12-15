@@ -12,7 +12,7 @@
 | **B2** | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ **Hoàn thành** – tag `b2-complete` (chờ nghiệm thu) |
 | **B3.1** | Thử thách 3 phút và Tin nhắn giữa người dùng thật | ✅ **Hoàn thành** – tag `b3.1-complete` (chờ nghiệm thu) |
 | **B3.2** | Bảng tin, lưu trữ hình ảnh thật, ẩn gợi ý | ✅ **Hoàn thành** – tag `b3.2-complete` (chờ nghiệm thu) |
-| B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
+| **B4** | Kiểm thử tổng thể, sửa lỗi, chuẩn bị triển khai | ✅ **Hoàn thành** – tag `b4-ready-for-deploy` (chờ nghiệm thu; chưa deploy) |
 
 Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-FINAL**.
 
@@ -63,7 +63,8 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 | **B1-FINAL** | **126** | **215** | **341** | 0 lỗi, 0 bỏ qua, 0 todo |
 | B2 | 131 | 217 | 348 | |
 | B3.1 | 135 | 219 | 354 | 0 lỗi |
-| **B3.2** | **139** | **221** | **360** | 0 lỗi |
+| B3.2 | 139 | 221 | 360 | 0 lỗi |
+| **B4** | **141** | **221** | **362** | 0 lỗi (+2 kiểm tra header Vercel; thêm kiểm tra tombstone vào test hiện có) |
 
 - Ở mọi mốc, `bun run lint` và `bun run build` đều đạt. Bài kiểm thử cũ không bị xóa hay đơn giản hóa.
 - **Kiểm thử trình duyệt B1-FINAL** (Chrome headless, chỉ database test, cả dev và bản build production cục bộ):
@@ -86,8 +87,8 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 | L1 | ~~Khám phá, Kết bạn, Online/Offline, thông báo kết bạn~~ đã có Backend ở **B2**; ~~Thử thách 3 phút, Tin nhắn~~ ở **B3.1**; ~~Bảng tin, thông báo Bảng tin, Ẩn gợi ý~~ ở **B3.2**. Không còn dữ liệu xã hội của tài khoản thật nằm riêng ở trình duyệt | Đã xử lý |
 | L2 | ~~Ảnh thư viện / ảnh đại diện lưu IndexedDB trên máy~~ đã lưu PostgreSQL (bytea) ở **B3.2**; bản IndexedDB cũ được giữ nguyên trên máy (không tự xóa) | Đã xử lý |
 | L3 | Chưa cấu hình Resend thật. Quên mật khẩu: nếu nhà cung cấp email phản hồi chậm hơn 1 giây thì vẫn lộ chênh lệch thời gian (R1′) | Trước khi bật email thật (B4) |
-| L4 | `POST /api/auth/verify-email` trả về thông tin tài khoản cho cả người chưa đăng nhập – cần rà soát bớt dữ liệu không cần thiết | Trước production (B4) |
-| L5 | CSP của trang giao diện đang report-only; chưa có security header trong `vercel.json` | B4 (triển khai) |
+| L4 | ~~verify-email trả thông tin tài khoản~~ đã sửa ở **B4** | Xong |
+| L5 | ~~Chưa có security header trong vercel.json~~ đã thêm ở **B4**; CSP vẫn Report-Only | Cân nhắc chuyển enforce sau khi thử thật |
 | L6 | Rate limit theo từng địa chỉ IPv6 (chưa gộp /64) | Ghi nhận, B4 nếu cần |
 | L7 | Mã chuyển tiếp xóa cookie kiểu cũ (`SameSite=None; Partitioned`) vẫn còn | Bỏ sau khi triển khai ổn định |
 | L8 | Đăng xuất xóa bản nháp onboarding của chính tài khoản (hành vi có từ trước, chưa thay đổi) | Chờ chủ dự án quyết định |
@@ -127,6 +128,18 @@ Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6
 - **Kiểm thử:** `test:unit` 139 (+4), `test:db` 221 (+2: `server/feed.test.ts`; cập nhật kỳ vọng số bảng / số migration), `lint`, `build` đạt. **Trình duyệt** (hai Chrome độc lập, hai tài khoản thật, chỉ database test, cả dev và bản build production cục bộ): đăng / sửa bài, F5, quan tâm, bình luận, xóa bình luận, thông báo + badge + điều hướng, chuyển ảnh cũ IndexedDB, thêm ảnh qua UI (nén 4MB ⇒ ~680KB), đổi thứ tự, xóa, đặt ảnh phụ làm ảnh đại diện, đổi ảnh đại diện, người khác xem ảnh từ trình duyệt khác, tắt công khai ⇒ 404, Ẩn gợi ý + F5 + đăng nhập lại. Console không lỗi (chỉ 404 cố ý khi kiểm tra quyền riêng tư và favicon).
 - **Hạn chế B3.2:** (a) database dev cần `bun run db:migrate` (không đụng dev); (b) ảnh trong PostgreSQL làm tăng dung lượng database (tối đa ~8×0,9MB + ảnh đại diện mỗi người) – theo dõi khi triển khai; (c) Bảng tin tối đa 100 bài gần nhất, không phân trang / lọc phía server (lọc, tìm kiếm vẫn ở giao diện); (d) thông báo Bảng tin có độ trễ polling (≤ 15 giây); (e) ảnh cũ IndexedDB không còn dùng sau khi chuyển nhưng vẫn nằm trên máy (cố ý, không tự xóa); (f) bài viết chưa hỗ trợ ảnh (chức năng hiện tại không có); (g) chưa xóa ảnh đại diện đã thay thế ngay (ảnh chưa dùng được dọn ở lần tải ảnh đại diện kế tiếp).
 - **File chưa commit ở thư mục gốc** (không do B3.2 tạo, **không commit, không xóa**): `a-*.png`, `b-*.png` (ảnh chụp kiểm thử trình duyệt B3.1), `accounts*.json` (tài khoản và cookie phiên của các lần kiểm thử B3.1, chỉ trên database test). Đã thêm quy tắc vào `.gitignore` để không bị commit nhầm; chủ dự án tự xóa khi không cần.
+
+## 9. B4 – Kiểm thử tổng thể và chuẩn bị triển khai (chờ nghiệm thu)
+
+- **Sửa lỗi:**
+  - **Ảnh đã xóa bị khôi phục từ IndexedDB cũ:** migration `20261217090000000_photo-tombstones` (bảng `deleted_photo_keys`); xóa ảnh ghi nhận khóa client, tải lại cùng khóa trả `created:false, photo:null`. IndexedDB không bị xóa (đúng quy tắc bảo toàn dữ liệu).
+  - **L4:** `POST /api/auth/verify-email` chỉ trả `{ok:true}`, không lộ thông tin tài khoản.
+  - **Favicon:** thêm `public/favicon.svg` + thẻ `<link rel=icon>` (hết lỗi 404 trong console).
+  - **L5:** `vercel.json` có header bảo mật cho trang tĩnh (CSP Report-Only khớp `spaCspDirectives`, nosniff, X-Frame-Options, Referrer-Policy, Permissions-Policy, HSTS) + `maxDuration` 30s + `buildCommand`; có test đồng bộ `vercelHeaders.test.ts`.
+- **Rà soát:** ảnh trả `Cache-Control: private, no-cache` + ETag + nosniff, có kiểm tra quyền; API không đăng nhập ⇒ 401; `/api/dev/mail` ⇒ 404 ở production; không có `.env` trong lịch sử Git.
+- **Kiểm thử trình duyệt** (Chrome headless, hai phiên độc lập, DB test; desktop 1280x800 và mobile 390x844; console không lỗi): đăng ký/đăng nhập/đăng xuất/F5, từ chối email ngoài HUST và sai mật khẩu, Khám phá, kết bạn + thông báo, tin nhắn, Online/Offline, chặn/bỏ chặn, thử thách 3 phút (B bấm Đồng ý, vào phòng, chat, khôi phục sau F5, kết thúc, quyết định), ảnh cũ IndexedDB chuyển lên server, ảnh đã xóa **không** quay lại sau F5 / đăng xuất-đăng nhập, chuyển A↔B cùng trình duyệt không lẫn dữ liệu. Bản **production build** cục bộ: chỉ kiểm tra nhanh (trang, favicon, header, 401, `/api/dev/mail` 404), **chưa** lặp lại toàn bộ luồng giao diện.
+- **Triển khai:** hướng dẫn trong [`DEPLOYMENT.md`](DEPLOYMENT.md). **Chưa** push, deploy hay migrate production.
+- **Hạn chế B4:** chưa thử Safari/Firefox/thiết bị thật, Vercel, PostgreSQL cloud, Resend thật (L12); polling tốn yêu cầu; ảnh bytea tốn dung lượng DB; CSP vẫn Report-Only. File tạm `a-*.png`, `b-*.png`, `accounts*.json` ở thư mục gốc đã nằm trong `.gitignore`, không commit, không xóa.
 
 ## Quy tắc làm việc tiết kiệm token
 

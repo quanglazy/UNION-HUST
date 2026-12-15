@@ -1023,15 +1023,12 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
       return { email, cookie: r.cookie as string, id: r.data.user.id as string, token: tokenFrom(lastEmailTo(email), '/verify-email') };
     }
 
-    it('token hợp lệ → 200 { ok: true, user } với emailVerified = true; không cần đăng nhập; token chỉ dùng 1 lần', async () => {
+    it('token hợp lệ → 200 { ok: true } (không trả thông tin tài khoản – B4/L4), emailVerified = true; không cần đăng nhập; token chỉ dùng 1 lần', async () => {
       const u = await registerWithEmail();
       const r = await api('POST', '/api/auth/verify-email', { body: { token: u.token } });
       assert.equal(r.status, 200);
-      assert.deepEqual(Object.keys(r.data).sort(), ['ok', 'user']);
+      assert.deepEqual(Object.keys(r.data), ['ok']);
       assert.equal(r.data.ok, true);
-      assertPublicUser(r.data.user);
-      assert.equal(r.data.user.emailVerified, true);
-      assert.equal(r.data.user.verifiedFields.email, true);
       assert.equal((await me(u.cookie)).data.user.emailVerified, true);
       assertErrorBody(await api('POST', '/api/auth/verify-email', { body: { token: u.token } }), 400);
     });
@@ -1636,7 +1633,8 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
       assert.equal((await sql('SELECT used_at FROM auth_tokens WHERE user_id = $1', [reg.data.user.id]))[0].used_at, null);
       const ok = await api('POST', '/api/auth/verify-email', { body: { token } });
       assert.equal(ok.status, 200);
-      assert.equal(ok.data.user.emailVerified, true);
+      assert.deepEqual(ok.data, { ok: true });
+      assert.equal((await sql('SELECT email_verified FROM users WHERE id = $1', [reg.data.user.id]))[0].email_verified, true);
     });
 
     it('đồng thời: 5 yêu cầu đặt lại mật khẩu cùng một token → đúng 1 thành công; mật khẩu cuối cùng là của yêu cầu thành công; mọi phiên bị hủy', async () => {
@@ -2468,7 +2466,7 @@ describe('API contract (B1-T4) – database kiểm thử dùng riêng', () => {
 
         const verify = await t7.call('POST', '/api/auth/verify-email', { body: { token } });
         assert.equal(verify.status, 200);
-        assert.equal(verify.data.user.emailVerified, true);
+        assert.deepEqual(verify.data, { ok: true });
 
         // Gửi lại (đã xác minh) / quên mật khẩu cũng đi vào hộp thư giả lập.
         const resend = await t7.call('POST', '/api/auth/verify-email/resend', { cookie: reg.cookie });

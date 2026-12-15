@@ -243,6 +243,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
       'challenge_rooms',
       'conversation_icebreakers',
       'conversation_prefs',
+      'deleted_photo_keys',
       'direct_messages',
       'feed_comments',
       'feed_interests',
@@ -296,7 +297,7 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
       'SELECT name, count(*) FROM pgmigrations GROUP BY name HAVING count(*) > 1'
     );
     assert.equal(dup.rowCount, 0);
-    assert.equal((await publicTables()).length, 24);
+    assert.equal((await publicTables()).length, 25);
     assert.deepEqual(await snapshotData(), before);
     assert.equal(before.users.length, 2);
   });
@@ -425,6 +426,11 @@ describe('PostgreSQL migration (database kiểm thử dùng riêng)', () => {
     await seedSampleData(store);
     await store.close();
     const before = await snapshotData();
+
+    // B4: lùi migration dấu vết ảnh đã xóa: chỉ mất 1 bảng.
+    assert.deepEqual(await migrateDown(), [MIGRATIONS[5]]);
+    assert.equal((await publicTables()).length, 24);
+    assert.deepEqual(await snapshotData(), before);
 
     // B3.2: lùi migration Bảng tin / ảnh: chỉ mất 6 bảng mới, dữ liệu còn nguyên.
     assert.deepEqual(await migrateDown(), [MIGRATIONS[4]]);

@@ -135,10 +135,10 @@ Ký hiệu lỗi: `400 field=x` nghĩa là body `{ "error": "<thông báo tiến
 
 ### 3.9. `POST /api/auth/verify-email`
 - Body: `{ token }`. Không cần đăng nhập.
-- `200 { ok: true, user: PublicAccount }` với `emailVerified: true`.
+- `200 { ok: true }` *(B4: không còn trả `user` – người gọi có thể chưa đăng nhập; Frontend vốn không dùng `user` này, tự đọc lại qua `GET /api/auth/me`)*. Sau khi xác minh `emailVerified = true`.
 - Lỗi: `400` (token thiếu/sai/hết hạn/đã dùng/sai mục đích).
 - *(B1-T6, K6)* Dùng token + đánh dấu đã xác minh trong **một transaction** (lỗi ⇒ token không bị mất).
-- *(B1-T7.1)* **Không tạo, không đổi phiên**: không có `Set-Cookie`; cookie gửi kèm (nếu có) giữ nguyên. Người đang đăng nhập A mở liên kết của B ⇒ B được xác minh, `/api/auth/me` vẫn là A. `user` trong phản hồi giữ nguyên (không đổi hợp đồng) nhưng Frontend **không** dùng nó để đặt trạng thái đăng nhập – sau khi xác minh, Frontend làm mới từ `GET /api/auth/me` và chỉ cập nhật khi phiên đó đúng là tài khoản đang đăng nhập (F2). Frontend gửi mỗi token **một lần** trong vòng đời trang (F1). Mở lại / F5 liên kết đã dùng ⇒ `400` như mọi token đã dùng.
+- *(B1-T7.1)* **Không tạo, không đổi phiên**: không có `Set-Cookie`; cookie gửi kèm (nếu có) giữ nguyên. Người đang đăng nhập A mở liên kết của B ⇒ B được xác minh, `/api/auth/me` vẫn là A. Frontend **không** dùng thông tin tài khoản trong phản hồi để đặt trạng thái đăng nhập – sau khi xác minh, Frontend làm mới từ `GET /api/auth/me` và chỉ cập nhật khi phiên đó đúng là tài khoản đang đăng nhập (F2). Frontend gửi mỗi token **một lần** trong vòng đời trang (F1). Mở lại / F5 liên kết đã dùng ⇒ `400` như mọi token đã dùng.
 
 ### 3.10. `POST /api/auth/verify-email/resend`
 - Thứ tự: đăng nhập → đã xác minh → dịch vụ email → rate limit → gửi.
@@ -352,3 +352,10 @@ Cùng quy tắc B2: cần phiên; route GHI cần `X-Requested-With` và `X-Unio
 Lỗi ảnh: `400 INVALID_IMAGE` (rỗng / không phải thân ảnh), `413 IMAGE_TOO_LARGE`, `415 INVALID_IMAGE` (chữ ký tệp không phải JPEG / PNG / WebP – bất kể `Content-Type`). Thân yêu cầu ảnh > 1MB bị từ chối ngay (`413`).
 
 Thay đổi dữ liệu công khai: `avatar` của hồ sơ (Khám phá, `/api/users/*`, Bảng tin) là địa chỉ API ảnh thay vì data URL Base64; hồ sơ có thêm `galleryPhotos[]` (id, url, …) khi chủ bật hiển thị công khai. Thông báo do Backend sở hữu thêm: `feed_interest`, `feed_comment` (`target.kind = "feed_post"`, `target.targetId` = id bài). Kiểm thử: `server/feed.test.ts`.
+
+## 11. Thay đổi hợp đồng ở B4
+
+- `POST /api/auth/verify-email`: trả `200 { "ok": true }`, **không còn trả `user`** (Frontend không dùng; lấy trạng thái qua `GET /api/auth/me`).
+- `DELETE /api/photos/gallery/:photoId`: ngoài việc xóa ảnh, ghi nhận "mốc xóa" (`deleted_photo_keys`) theo `X-Client-Key` của ảnh.
+- `POST /api/photos/gallery` với `X-Client-Key` đã bị xóa trước đó: trả `200 { "photo": null, "created": false }` (không tạo lại ảnh). Mục đích: ảnh đã xóa trên server không bị khôi phục từ IndexedDB cũ khi đăng nhập lại / F5. Người dùng khác dùng cùng khóa vẫn tạo bình thường (`201`).
+- Không đổi endpoint nào khác. Favicon `/favicon.svg` và header bảo mật Vercel là cấu hình tĩnh, không thuộc hợp đồng API.

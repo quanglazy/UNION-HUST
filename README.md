@@ -2,7 +2,7 @@
 
 Website kết nối bạn bè sinh viên Đại học Bách khoa Hà Nội (HUST) qua sở thích chung, môn học chung và **Thử thách trò chuyện 3 phút** không áp lực. Dự án môn ITSS2.
 
-## Trạng thái hiện tại (B1 – Nền tảng Backend đã hoàn thành)
+## Trạng thái hiện tại (B4 – sẵn sàng triển khai, chưa deploy)
 
 - **Frontend**: React 19 + Vite + Tailwind, giao diện đã đóng băng (Frontend Freeze, Đợt 1–10.1). Không thay đổi UI/UX khi nâng cấp backend.
 - **Backend thật**: Express 4 + **PostgreSQL** (migration bằng `node-pg-migrate`).
@@ -50,6 +50,10 @@ bun run build
 $env:NODE_ENV="production"; $env:APP_URL="http://localhost:3000"; bun run start
 ```
 
+## Triển khai (Vercel + PostgreSQL cloud + Resend)
+
+Hướng dẫn đầy đủ, danh sách biến môi trường, migration production và giới hạn tài nguyên: [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Tóm tắt: đặt `APP_URL` (https), `DATABASE_URL`, `RESEND_API_KEY`, `EMAIL_FROM` trong Vercel; chạy `db:migrate` thủ công với database production **trước** khi deploy. Chưa triển khai thật.
+
 ## Kiểm thử
 
 | Lệnh | Nội dung |
@@ -78,12 +82,13 @@ Dữ liệu Demo chỉ nằm trong `localStorage` và IndexedDB của trình duy
 | B2 | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ Hoàn thành (`b2-complete`, chờ nghiệm thu) |
 | B3.1 | Thử thách 3 phút, Tin nhắn | ✅ Hoàn thành (`b3.1-complete`) |
 | B3.2 | Bảng tin, lưu trữ hình ảnh thật, Ẩn gợi ý | ✅ Hoàn thành (`b3.2-complete`, chờ nghiệm thu) |
-| B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
+| B4 | Kiểm thử tổng thể, sửa lỗi, chuẩn bị triển khai | ✅ Hoàn thành (`b4-ready-for-deploy`, chờ nghiệm thu) |
 
 ## Tài liệu (`docs/`)
 
 - [`DEVELOPMENT_PROGRESS.md`](docs/DEVELOPMENT_PROGRESS.md) – tiến độ, commit/tag, kết quả kiểm thử, hạn chế.
 - [`API_CONTRACT.md`](docs/API_CONTRACT.md), [`API_CONVENTIONS.md`](docs/API_CONVENTIONS.md) – hợp đồng và quy ước API.
+- [`DEPLOYMENT.md`](docs/DEPLOYMENT.md) – triển khai Vercel, PostgreSQL cloud, Resend.
 - [`DATABASE.md`](docs/DATABASE.md) – PostgreSQL, migration, lệnh `db:*`.
 - [`BACKEND_HANDOFF.md`](docs/BACKEND_HANDOFF.md) – API hiện có, API cần xây dựng, lưu trữ dữ liệu ở Frontend.
 - [`PROJECT_OVERVIEW.md`](docs/PROJECT_OVERVIEW.md), [`USER_FLOWS.md`](docs/USER_FLOWS.md), [`TESTING_CHECKLIST.md`](docs/TESTING_CHECKLIST.md), [`FRONTEND_FREEZE.md`](docs/FRONTEND_FREEZE.md).

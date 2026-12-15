@@ -13,4 +13,5 @@ export const MIGRATION_MANIFEST: readonly string[] = [
   '20261215090000000_social-foundation',
   '20261215150000000_interaction-foundation',
   '20261216090000000_feed-and-media',
+  '20261217090000000_photo-tombstones',
 ];
