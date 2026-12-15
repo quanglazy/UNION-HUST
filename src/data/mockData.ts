@@ -1,11 +1,11 @@
-import {
+import type {
   ChallengePrompt,
   FeedPost,
   QuickUpdateTemplate,
   ReactionLabel,
   SharedSpace,
   StudentProfile,
-} from '../types/union';
+} from '../types/union.ts';
 
 export const ASSETS = {
   welcomeIllustration: '/src/assets/images/union_welcome_friends_1794933121804.jpg',

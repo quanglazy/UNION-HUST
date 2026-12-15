@@ -1,5 +1,5 @@
-import { ASSETS, HUST_UNIVERSITY_NAME } from '../data/mockData';
-import {
+import { ASSETS, HUST_UNIVERSITY_NAME } from '../data/mockData.ts';
+import type {
   AccountPrivacySettings,
   AppNotificationItem,
   BlockRelation,
@@ -14,9 +14,9 @@ import {
   MessagingStoreState,
   RealtimeChatStoreState,
   StudentProfile,
-} from '../types/union';
-import { sanitizeDemoFeedPosts } from './feedLogic';
-import { sanitizeDemoNotifications } from './notificationLogic';
+} from '../types/union.ts';
+import { sanitizeDemoFeedPosts } from './feedLogic.ts';
+import { sanitizeDemoNotifications } from './notificationLogic.ts';
 
 export const DEMO_FRIENDSHIP_STORAGE_KEY = 'union_hust_demo_friendship_v1';
 

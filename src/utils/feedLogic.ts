@@ -1,6 +1,6 @@
-import { ALL_INTEREST_TAGS, ASSETS, INITIAL_FEED_POSTS } from '../data/mockData';
-import { FeedComment, FeedPost } from '../types/union';
-import { formatRequestTimestamp } from './friendshipLogic';
+import { ALL_INTEREST_TAGS, ASSETS, INITIAL_FEED_POSTS } from '../data/mockData.ts';
+import type { FeedComment, FeedPost } from '../types/union.ts';
+import { formatRequestTimestamp } from './friendshipLogic.ts';
 
 export const FEED_POST_MIN_LENGTH = 8;
 export const FEED_POST_MAX_LENGTH = 500;

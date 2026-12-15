@@ -107,8 +107,35 @@ import {
   respondFriendRequestApi,
   sendFriendRequestApi,
   setPresenceApi,
+  unfriendApi,
   type SocialActionResult,
 } from './utils/socialApi';
+import {
+  cancelChallengeInviteApi,
+  changeRoomPromptApi,
+  deleteConversationApi,
+  dismissIcebreakerApi,
+  endRoomApi,
+  fetchInteractionSync,
+  markConversationReadApi,
+  replyIcebreakerApi,
+  respondChallengeInviteApi,
+  sendChallengeInviteApi,
+  sendDirectMessageApi,
+  sendIcebreakerApi,
+  sendRoomMessageApi,
+  submitDecisionApi,
+  submitSafetyReportApi,
+  togglePinConversationApi,
+  type InteractionActionResult,
+} from './utils/interactionApi';
+import {
+  applyMessagingFromServer,
+  applyRealtimeFromServer,
+  interactionPollIntervalMs,
+  nextMessageSince,
+  type InteractionSnapshot,
+} from './utils/interactionLogic';
 import {
   friendshipStateFromSnapshot,
   mergeServerNotifications,
@@ -587,6 +614,9 @@ export default function App() {
   socialProfilesRef.current = socialProfiles;
   const discoverIdsRef = useRef<string[]>([]);
   discoverIdsRef.current = serverDiscover.profiles.map((p) => p.id);
+  // B3.1: mốc tin nhắn đã đồng bộ + số tin chưa đọc theo từng người (do Backend tính) của tài khoản thật.
+  const interactionSinceRef = useRef(0);
+  const [unreadByPartner, setUnreadByPartner] = useState<Record<string, number>>({});
 
   // Solution 1 – 3-Minute Challenge (Friend-only: direct partner vs random among friends)
   const [challengeMode, setChallengeMode] = useState<ChallengeMode>(() => {
@@ -709,6 +739,8 @@ export default function App() {
     setFocusedFeedPostId(null);
     setIsNotificationCenterOpen(false);
     setStandardMessagingState(createInitialStandardMessagingState());
+    interactionSinceRef.current = 0;
+    setUnreadByPartner({});
     setActiveChatUserId(null);
     setChatActionError(undefined);
     setSpaces(INITIAL_SHARED_SPACES);
@@ -1536,7 +1568,8 @@ export default function App() {
         ...prev,
         presenceByUserId: mergeServerPresence(
           prev.presenceByUserId,
-          snapshot.presence
+          snapshot.presence,
+          true
         ),
       }));
       const missing = missingProfileIds(
@@ -1596,6 +1629,78 @@ export default function App() {
         });
     },
     [applySocialSnapshot, showToast]
+  );
+
+  // ---------- B3.1: Thử thách 3 phút + Tin nhắn của tài khoản thật do Backend quyết định ----------
+  const applyInteractionSnapshot = useCallback(
+    (snapshot: InteractionSnapshot, forAccountId: string) => {
+      // Bỏ qua phản hồi đến muộn của tài khoản khác (đổi tài khoản / đăng xuất trong lúc chờ).
+      if (accountIdRef.current !== forAccountId) return;
+      const clientNow = Date.now();
+      setStandardRealtimeState((prev) =>
+        applyRealtimeFromServer(prev, snapshot, clientNow)
+      );
+      setStandardMessagingState((prev) =>
+        applyMessagingFromServer(prev, snapshot, forAccountId)
+      );
+      setUnreadByPartner(snapshot.unread);
+      interactionSinceRef.current = Math.max(
+        interactionSinceRef.current,
+        nextMessageSince(snapshot)
+      );
+      setNowMs(clientNow);
+      const missing = missingProfileIds(
+        snapshot.profileIds,
+        socialProfilesRef.current,
+        forAccountId
+      );
+      if (missing.length > 0) {
+        void lookupProfiles(missing)
+          .then((list) => {
+            if (accountIdRef.current !== forAccountId) return;
+            setSocialProfiles((prev) => {
+              const next = { ...prev };
+              list.forEach((p) => {
+                next[p.id] = serverProfileToStudentProfile(p);
+              });
+              return next;
+            });
+          })
+          .catch(() => undefined);
+      }
+    },
+    []
+  );
+
+  /**
+   * Thao tác ghi tương tác (mời, trả lời, nhắn tin…): gọi Backend, áp dụng ảnh chụp mới. Lỗi ⇒ báo cho người dùng
+   * (thông điệp tiếng Việt do Backend quyết định), đồng bộ lại và trả về null để nơi gọi dừng luồng.
+   */
+  const runInteractionWrite = useCallback(
+    async (
+      work: () => Promise<InteractionActionResult>,
+      onError?: (message: string) => void
+    ): Promise<InteractionActionResult | null> => {
+      const accountId = accountIdRef.current;
+      if (!accountId) return null;
+      try {
+        const result = await work();
+        applyInteractionSnapshot(result.snapshot, accountId);
+        return result;
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Không thể đồng bộ với máy chủ. Vui lòng thử lại.';
+        onError?.(message);
+        showToast(message, 'error');
+        fetchInteractionSync(interactionSinceRef.current)
+          .then((snap) => applyInteractionSnapshot(snap, accountId))
+          .catch(() => undefined);
+        return null;
+      }
+    },
+    [applyInteractionSnapshot, showToast]
   );
 
   // Heartbeat (30 giây) + đồng bộ (15 giây). Chỉ khi đã hoàn thiện hồ sơ; dừng khi đăng xuất / đổi tài khoản.
@@ -1659,7 +1764,8 @@ export default function App() {
           ...prev,
           presenceByUserId: mergeServerPresence(
             prev.presenceByUserId,
-            Object.fromEntries(res.profiles.map((p) => [p.id, p.presence]))
+            Object.fromEntries(res.profiles.map((p) => [p.id, p.presence])),
+            true
           ),
         }));
       } catch {
@@ -2073,6 +2179,96 @@ export default function App() {
     };
   }, [activeProfilesById, activeRealtimeState.activeRoom, activeViewerId, nowMs]);
 
+  // B3.1: đồng bộ tương tác (polling đơn giản). 2–3 giây khi đang mở cuộc trò chuyện / thử thách / có lời mời chờ,
+  // 10 giây khi nhàn rỗi, 30 giây khi tab ẩn. Mỗi vòng cũng làm mới thông báo (huy hiệu, điều hướng).
+  const interactionPollContextRef = useRef({
+    chatOpen: false,
+    challengeActive: false,
+    hasPendingInvite: false,
+  });
+  interactionPollContextRef.current = {
+    chatOpen:
+      currentScreen === 'screen09' ||
+      (activeChatUserId !== null && currentScreen === 'screen11'),
+    challengeActive:
+      activeLiveRoom !== null ||
+      currentScreen === 'screen06' ||
+      currentScreen === 'screen07' ||
+      currentScreen === 'screen08' ||
+      pendingDecisionEndedRoom !== null,
+    hasPendingInvite: activeRealtimeState.invites.some(
+      (i) => i.status === 'pending'
+    ),
+  };
+  // Vào chế độ "đang dùng" (mở trò chuyện / thử thách / có lời mời chờ) ⇒ đồng bộ ngay thay vì chờ hết chu kỳ chậm.
+  const interactionPollNowRef = useRef<(() => void) | null>(null);
+  const interactionFastMode =
+    interactionPollIntervalMs({
+      ...interactionPollContextRef.current,
+      visible: true,
+    }) <= 2500;
+  useEffect(() => {
+    if (interactionFastMode) interactionPollNowRef.current?.();
+  }, [interactionFastMode]);
+  useEffect(() => {
+    if (!authUser?.id || !authUser.profileCompleted) return;
+    const accountId = authUser.id;
+    let cancelled = false;
+    let timer: number | undefined;
+    let round = 0;
+    const tick = async () => {
+      round += 1;
+      const context = interactionPollContextRef.current;
+      const visible = document.visibilityState === 'visible';
+      const interval = interactionPollIntervalMs({ ...context, visible });
+      try {
+        const [interaction, social] = await Promise.all([
+          fetchInteractionSync(interactionSinceRef.current),
+          // Thông báo cùng nhịp (mỗi 2 vòng khi đang dùng nhanh để giảm tải).
+          interval <= 2500 && round % 2 === 0
+            ? Promise.resolve(null)
+            : fetchSocialSync(discoverIdsRef.current).catch(() => null),
+        ]);
+        if (cancelled) return;
+        applyInteractionSnapshot(interaction, accountId);
+        if (social) applySocialSnapshot(social, accountId);
+      } catch {
+        // Mất mạng / máy chủ tạm lỗi: giữ dữ liệu đang hiển thị, thử lại ở lượt sau.
+      }
+      if (!cancelled) timer = window.setTimeout(() => void tick(), interval);
+    };
+    interactionSinceRef.current = 0;
+    void tick();
+    const pollNow = () => {
+      window.clearTimeout(timer);
+      void tick();
+    };
+    interactionPollNowRef.current = pollNow;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') pollNow();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      interactionPollNowRef.current = null;
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [
+    authUser?.id,
+    authUser?.profileCompleted,
+    applyInteractionSnapshot,
+    applySocialSnapshot,
+  ]);
+
+  // Mở cuộc trò chuyện có tin chưa đọc ⇒ báo Backend đánh dấu đã đọc (và các thông báo tin nhắn của người đó).
+  const unreadOfOpenChat =
+    !isDemoMode && activeChatUserId ? unreadByPartner[activeChatUserId] ?? 0 : 0;
+  useEffect(() => {
+    if (!activeChatUserId || unreadOfOpenChat <= 0) return;
+    void runInteractionWrite(() => markConversationReadApi(activeChatUserId));
+  }, [activeChatUserId, unreadOfOpenChat, runInteractionWrite]);
+
   // Reload recovery & synced ended-room redirect for both Demo A and Demo B
   useEffect(() => {
     const room = activeRealtimeState.activeRoom;
@@ -2276,6 +2472,38 @@ export default function App() {
         return;
       }
 
+      const finishSend = (inviteId: string, message?: string) => {
+        setViewedInviteId(inviteId);
+        setDismissedModalInviteId(null);
+        setChallengeMode('profile');
+        setChallengePartnerId(partnerId);
+        setChallengeQuickTags(
+          activeViewerProfile.interests.length > 0
+            ? activeViewerProfile.interests
+            : ['Xem phim', 'Âm nhạc']
+        );
+        if (currentScreen !== 'screen06') {
+          setReturnScreen(currentScreen);
+        }
+        navigateToScreen(
+          'screen06',
+          `/challenge/${encodeURIComponent(partnerId)}`
+        );
+        showToast(
+          message ||
+            `Đã gửi lời mời trò chuyện 3 phút tới ${targetName}.`,
+          'success'
+        );
+      };
+
+      if (!isDemoMode) {
+        // B3.1: tài khoản thật – Backend kiểm tra điều kiện, tạo lời mời và thông báo cho người nhận.
+        void runInteractionWrite(() => sendChallengeInviteApi(partnerId)).then((res) => {
+          if (res?.invite) finishSend(res.invite.id, res.message);
+        });
+        return;
+      }
+
       const result = sendInstantChatInvite(
         activeRealtimeState,
         activeFriendshipState,
@@ -2315,27 +2543,7 @@ export default function App() {
         },
         now
       );
-      setViewedInviteId(result.invite.id);
-      setDismissedModalInviteId(null);
-      setChallengeMode('profile');
-      setChallengePartnerId(partnerId);
-      setChallengeQuickTags(
-        activeViewerProfile.interests.length > 0
-          ? activeViewerProfile.interests
-          : ['Xem phim', 'Âm nhạc']
-      );
-      if (currentScreen !== 'screen06') {
-        setReturnScreen(currentScreen);
-      }
-      navigateToScreen(
-        'screen06',
-        `/challenge/${encodeURIComponent(partnerId)}`
-      );
-      showToast(
-        result.message ||
-          `Đã gửi lời mời trò chuyện 3 phút tới ${targetName}.`,
-        'success'
-      );
+      finishSend(result.invite.id, result.message);
     },
     [
       activeFriendshipState,
@@ -2348,8 +2556,10 @@ export default function App() {
       currentScreen,
       emitAppNotification,
       getPrivacyForUserId,
+      isDemoMode,
       navigateToScreen,
       outgoingPendingInvite,
+      runInteractionWrite,
       showToast,
       updateActiveRealtimeState,
     ]
@@ -2365,6 +2575,36 @@ export default function App() {
       const senderId = targetInvite?.senderId || '';
       const senderProfile = senderId ? activeProfilesById[senderId] : null;
       const senderName = senderProfile?.name || 'sinh viên HUST';
+
+      if (!isDemoMode) {
+        // B3.1: tài khoản thật – Backend kiểm tra hạn 03:00, tạo phòng 3 phút và thông báo cho người gửi.
+        void runInteractionWrite(() =>
+          respondChallengeInviteApi(inviteId, decision, challengeQuickTags)
+        ).then((res) => {
+          if (!res) return;
+          const room = res.snapshot.realtime.activeRoom;
+          if (decision === 'accept' && room && room.status === 'active') {
+            setViewedInviteId(null);
+            setDismissedModalInviteId(null);
+            setChallengeMode('profile');
+            setChallengePartnerId(senderId);
+            setDiscussedTopics(room.discussedTopics);
+            navigateToScreen('screen07');
+            showToast(
+              res.message ||
+                'Đã vào thẳng phòng trò chuyện 3 phút! Đồng hồ 03:00 bắt đầu ngay.',
+              'success'
+            );
+          } else if (decision === 'decline') {
+            setDismissedModalInviteId(inviteId);
+            showToast(
+              res.message || `Đã từ chối nhẹ nhàng lời mời của ${senderName}.`,
+              'neutral'
+            );
+          }
+        });
+        return;
+      }
 
       const sharedCourses = getSharedCourses(
         activeViewerProfile.courses,
@@ -2494,7 +2734,9 @@ export default function App() {
       activeViewerProfile.name,
       challengeQuickTags,
       emitAppNotification,
+      isDemoMode,
       navigateToScreen,
+      runInteractionWrite,
       showToast,
       updateActiveRealtimeState,
     ]
@@ -2513,6 +2755,17 @@ export default function App() {
       const senderName =
         (targetInvite && activeProfilesById[targetInvite.senderId]?.name) ||
         activeViewerProfile.name;
+
+      if (!isDemoMode) {
+        void runInteractionWrite(() => cancelChallengeInviteApi(inviteId)).then(
+          (res) => {
+            if (!res) return;
+            setViewedInviteId(inviteId);
+            showToast(res.message || 'Đã hủy lời mời trò chuyện 3 phút.', 'neutral');
+          }
+        );
+        return;
+      }
 
       const result = cancelInstantInvite(
         activeRealtimeState,
@@ -2540,6 +2793,8 @@ export default function App() {
       activeRealtimeState,
       activeViewerId,
       activeViewerProfile.name,
+      isDemoMode,
+      runInteractionWrite,
       showToast,
       updateActiveRealtimeState,
     ]
@@ -2553,6 +2808,20 @@ export default function App() {
       senderAnswer: string;
     }) => {
       if (!offlineIcebreakerTarget) return;
+      if (!isDemoMode) {
+        const target = offlineIcebreakerTarget;
+        void runInteractionWrite(() =>
+          sendIcebreakerApi({ receiverId: target.id, ...payload })
+        ).then((res) => {
+          if (!res) return;
+          setOfflineIcebreakerTarget(null);
+          showToast(
+            res.message || `Đã gửi thẻ câu hỏi mở lời cho ${target.name}.`,
+            'success'
+          );
+        });
+        return;
+      }
       const now = Date.now();
       const result = sendOfflineIcebreakerCard(
         activeRealtimeState,
@@ -2612,7 +2881,9 @@ export default function App() {
       activeViewerId,
       activeViewerProfile.name,
       emitAppNotification,
+      isDemoMode,
       offlineIcebreakerTarget,
+      runInteractionWrite,
       showToast,
       updateActiveRealtimeState,
     ]
@@ -2627,6 +2898,16 @@ export default function App() {
       const senderName =
         (targetCard && activeProfilesById[targetCard.senderId]?.name) ||
         'bạn HUST';
+      if (!isDemoMode) {
+        void runInteractionWrite(() => replyIcebreakerApi(cardId, replyText)).then(
+          (res) => {
+            if (res) {
+              showToast(res.message || `Đã gửi phản hồi tới ${senderName}.`, 'success');
+            }
+          }
+        );
+        return;
+      }
       const result = replyToOfflineIcebreakerCard(
         activeRealtimeState,
         activeFriendshipState,
@@ -2676,6 +2957,8 @@ export default function App() {
       activeViewerId,
       activeViewerProfile.name,
       emitAppNotification,
+      isDemoMode,
+      runInteractionWrite,
       showToast,
       updateActiveRealtimeState,
     ]
@@ -2686,15 +2969,58 @@ export default function App() {
       updateActiveRealtimeState((prev) =>
         dismissOfflineIcebreakerCard(prev, cardId, activeViewerId)
       );
+      if (!isDemoMode) void runInteractionWrite(() => dismissIcebreakerApi(cardId));
       showToast('Đã ẩn thẻ câu hỏi mở lời này.', 'neutral');
     },
-    [activeViewerId, showToast, updateActiveRealtimeState]
+    [
+      activeViewerId,
+      isDemoMode,
+      runInteractionWrite,
+      showToast,
+      updateActiveRealtimeState,
+    ]
   );
 
   const handleSubmitConnectionDecision = useCallback(
     (choice: ConnectionDecisionChoice) => {
       const now = Date.now();
       setNowMs(now);
+      if (!isDemoMode) {
+        // B3.1: Backend lưu lựa chọn riêng tư, chốt kết quả hai chiều và tạo quan hệ bạn bè khi cả hai cùng đồng ý.
+        const room = activeRealtimeState.activeRoom;
+        if (!room) return;
+        const partnerId =
+          room.participantIds.find((id) => id !== activeViewerId) || '';
+        const partnerName = activeProfilesById[partnerId]?.name || 'bạn HUST';
+        void runInteractionWrite(() => submitDecisionApi(room.id, choice)).then(
+          (res) => {
+            if (!res) return;
+            if (res.timedOut) {
+              showToast(
+                res.message ||
+                  'Đã hết thời gian chờ 3 phút để quyết định kết nối. Phiên kết nối đã khép lại.',
+                'neutral'
+              );
+            } else if (res.mutualJustFormed) {
+              showToast(
+                `Kết nối thành công! Bạn và ${partnerName} đã trở thành bạn bè và mở khóa Nhắn tin.`,
+                'success'
+              );
+            } else if (res.closedWithoutConsensusJustNow) {
+              showToast(
+                'Hai bạn chưa có sự đồng thuận để tiếp tục kết nối. Phiên kết nối đã khép lại nhẹ nhàng.',
+                'neutral'
+              );
+            } else {
+              showToast(
+                'Đang chờ quyết định kết nối. Lựa chọn riêng tư của bạn đã được lưu — bạn có thể rời màn hình mà không làm mất quyết định.',
+                'neutral'
+              );
+            }
+          }
+        );
+        return;
+      }
       const result = submitRoomConnectionDecision(
         activeRealtimeState,
         activeFriendshipState,
@@ -2777,6 +3103,8 @@ export default function App() {
       activeViewerId,
       activeViewerProfile.name,
       emitFinalChallengeDecisionNotifications,
+      isDemoMode,
+      runInteractionWrite,
       showToast,
       updateActiveFriendshipState,
       updateActiveMessagingState,
@@ -4270,6 +4598,14 @@ export default function App() {
 
   const handleSendDirectMessage = (targetId: string, text: string) => {
     setChatActionError(undefined);
+    if (!isDemoMode) {
+      // B3.1: Backend kiểm tra kết bạn / chặn, lưu tin, tạo thông báo cho người nhận.
+      void runInteractionWrite(
+        () => sendDirectMessageApi(targetId, text),
+        (message) => setChatActionError(message)
+      );
+      return;
+    }
     const now = Date.now();
     const result = sendDirectMessage(
       activeMessagingState,
@@ -4308,6 +4644,20 @@ export default function App() {
 
   const handleTogglePinConversation = (targetId: string) => {
     const targetName = activeProfilesById[targetId]?.name || 'cuộc trò chuyện';
+    if (!isDemoMode) {
+      void runInteractionWrite(() => togglePinConversationApi(targetId)).then(
+        (res) => {
+          if (!res) return;
+          showToast(
+            res.pinned
+              ? `Đã ghim cuộc trò chuyện với ${targetName} lên đầu danh sách.`
+              : `Đã bỏ ghim cuộc trò chuyện với ${targetName}.`,
+            'success'
+          );
+        }
+      );
+      return;
+    }
     const result = togglePinConversation(
       activeMessagingState,
       activeViewerId,
@@ -4327,6 +4677,20 @@ export default function App() {
     const targetName = activeProfilesById[targetId]?.name || 'người dùng này';
     setBusyActionKey(`delete-${targetId}`);
     const now = Date.now();
+    if (!isDemoMode) {
+      void runInteractionWrite(() => deleteConversationApi(targetId)).then(
+        (res) => {
+          setBusyActionKey(null);
+          if (!res) return;
+          if (activeChatUserId === targetId) setActiveChatUserId(null);
+          showToast(
+            `Đã xóa cuộc trò chuyện với ${targetName} khỏi danh sách của bạn. Người kia vẫn giữ được nội dung phía họ.`,
+            'neutral'
+          );
+        }
+      );
+      return;
+    }
     updateActiveMessagingState((prev) =>
       deleteConversationForViewer(prev, activeViewerId, targetId, now)
     );
@@ -4406,6 +4770,26 @@ export default function App() {
     );
   };
 
+  /** B3.1: hủy kết bạn (chỉ tài khoản thật). Backend xóa quan hệ bạn bè; lịch sử tin nhắn giữ chế độ chỉ đọc. */
+  const handleUnfriendUser = (targetId: string) => {
+    if (isDemoMode) return;
+    const targetName = activeProfilesById[targetId]?.name || 'người dùng này';
+    setBusyActionKey(`unfriend-${targetId}`);
+    void runSocialWrite(() => unfriendApi(targetId))
+      .then((res) => {
+        if (res) {
+          showToast(res.message || `Đã hủy kết bạn với ${targetName}.`, 'neutral');
+        }
+      })
+      .catch((err) => {
+        showToast(
+          err instanceof Error ? err.message : 'Không thể hủy kết bạn lúc này.',
+          'error'
+        );
+      })
+      .finally(() => setBusyActionKey(null));
+  };
+
   const handleOpenReportUser = (
     profile: StudentProfile,
     context: SafetyReportRecord['context']
@@ -4435,6 +4819,16 @@ export default function App() {
       now
     );
     updateActiveRealtimeState(() => result.state);
+    if (!isDemoMode) {
+      void runInteractionWrite(() =>
+        submitSafetyReportApi({
+          targetId: payload.targetId,
+          reason: payload.reason,
+          details: payload.details,
+          context: payload.context,
+        })
+      );
+    }
     setReportTarget(null);
 
     if (payload.alsoBlock) {
@@ -5205,16 +5599,31 @@ export default function App() {
             nowMs={nowMs}
             isDemoMode={isDemoMode}
             demoCounterpartPersona={demoCounterpart}
-            onSendRoomMessage={(text) =>
+            onSendRoomMessage={(text) => {
               updateActiveRealtimeState((prev) =>
                 appendRoomMessage(prev, activeViewerId, text, Date.now())
-              )
-            }
-            onChangeRoomPrompt={(nextIndex, category, question) =>
+              );
+              if (!isDemoMode) {
+                void runInteractionWrite(() =>
+                  sendRoomMessageApi(activeLiveRoom.id, text)
+                );
+              }
+            }}
+            onChangeRoomPrompt={(nextIndex, category, question) => {
               updateActiveRealtimeState((prev) =>
                 changeRoomPrompt(prev, nextIndex, category, question, Date.now())
-              )
-            }
+              );
+              if (!isDemoMode) {
+                void runInteractionWrite(() =>
+                  changeRoomPromptApi(
+                    activeLiveRoom.id,
+                    nextIndex,
+                    category,
+                    question
+                  )
+                );
+              }
+            }}
             onTogglePartnerDisconnect={(partnerId) => {
               const name = activeProfilesById[partnerId]?.name || 'Đối phương';
               updateActiveRealtimeState((prev) =>
@@ -5244,6 +5653,16 @@ export default function App() {
               updateActiveRealtimeState((prev) =>
                 endActiveChallengeRoom(prev, activeViewerId, reason, Date.now())
               );
+              if (!isDemoMode) {
+                void runInteractionWrite(() =>
+                  endRoomApi(
+                    activeLiveRoom.id,
+                    reason === 'completed' || reason === 'partner_left'
+                      ? reason
+                      : 'ended_early'
+                  )
+                );
+              }
               setCurrentScreen('screen08');
             }}
           />
@@ -5377,6 +5796,7 @@ export default function App() {
                 handleBlockUser(userId, { stayInMessages: true })
               }
               onUnblockUser={handleUnblockUser}
+              onUnfriendUser={isDemoMode ? undefined : handleUnfriendUser}
               onOpenBlockedSettings={() => navigateToScreen('screen13')}
               onGoToDiscover={() => navigateToScreen('screen04')}
               onGoToFriendRequests={() => navigateToScreen('screen14')}
@@ -6194,7 +6614,11 @@ export default function App() {
         <BottomNav
           activeTab={activeNavTab}
           onSelectTab={handleSelectNavTab}
-          unreadChatCount={visibleConversations.length}
+          unreadChatCount={
+            isDemoMode
+              ? visibleConversations.length
+              : Object.values(unreadByPartner).filter((n) => n > 0).length
+          }
           pendingRequestCount={pendingReceivedCount}
         />
       )}

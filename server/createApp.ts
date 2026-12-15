@@ -34,6 +34,8 @@ import { createHealthRouter } from './routes/health.ts';
 import { createProfileRouter } from './routes/profile.ts';
 import { createSocialRouter } from './routes/social.ts';
 import { SocialStore } from './social/socialStore.ts';
+import { InteractionStore } from './interaction/interactionStore.ts';
+import { createInteractionRouter } from './routes/interaction.ts';
 
 // Giữ các export cũ để mã và kiểm thử hiện có không phải đổi.
 export {
@@ -82,6 +84,7 @@ export async function createApp(
   const email = options?.email ?? createEmailService({ allowDevOutbox, log });
   const pool = getStorePool(store);
   const social = pool ? new SocialStore(pool) : null;
+  const interactions = pool ? new InteractionStore(pool) : null;
   const deps = { store, sessions, email, social };
 
   const app = express();
@@ -99,7 +102,10 @@ export async function createApp(
   app.use(createAccountRouter(deps));
   app.use(createProfileRouter(deps));
   app.use(createChallengeRouter(deps));
-  if (social) app.use(createSocialRouter(deps, social));
+  if (social) {
+    app.use(createSocialRouter(deps, social, { onBlock: interactions ? (a, b) => interactions.onBlock(a, b) : undefined }));
+  }
+  if (interactions) app.use(createInteractionRouter(deps, interactions));
   if (allowDevOutbox) app.use(createDevMailRouter({ email }));
   app.use(createHealthRouter({ store, log, timeoutMs: options?.healthTimeoutMs }));
 

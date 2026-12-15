@@ -295,7 +295,7 @@ Mọi route dưới đây: **cần phiên** (cookie; thiếu ⇒ `401`). Route G
 | `GET /api/social/sync?presenceIds=` | Ảnh chụp trạng thái cho polling: `requests`, `friendPairs`, `blocks` (chỉ khối do chính mình tạo), `notifications`, `friendNotices`, `unreadCount`, `presence`, `profileIds`. |
 | `POST /api/friends/requests` `{ receiverId }` | Gửi lời mời (`201`). Lỗi: `400` tự gửi, `403 BLOCKED_BY_ME`, `404` (không tồn tại / ẩn / **người đã chặn mình** – cùng một phản hồi), `409 ALREADY_FRIENDS / REQUEST_ALREADY_SENT / REQUEST_RECEIVED`. |
 | `POST /api/friends/requests/:id/accept\|decline\|cancel` | Chỉ người nhận (accept/decline) hoặc người gửi (cancel); người ngoài cuộc ⇒ `404`; không còn chờ ⇒ `409 NOT_PENDING`. |
-| `DELETE /api/friends/:userId` | Hủy kết bạn (`404 NOT_FRIENDS` nếu chưa là bạn). *Chưa có nút trên giao diện (không thuộc UI đã nghiệm thu).* |
+| `DELETE /api/friends/:userId` | Hủy kết bạn (`404 NOT_FRIENDS` nếu chưa là bạn). *Từ B3.1 có mục “Hủy kết bạn” trong menu hội thoại.* |
 | `PUT /api/blocks/:userId`, `DELETE /api/blocks/:userId` | Chặn (xóa quan hệ bạn bè, hủy lời mời đang chờ; lặp lại không lỗi) / bỏ chặn (không tự khôi phục bạn bè). |
 | `POST /api/notifications/:id/read`, `POST /api/notifications/read-all` `{ scope: bell\|friend_notices\|all }` | Đánh dấu đã đọc (chỉ thông báo của chính mình). |
 | `PUT /api/presence` `{ status: offline\|online\|ready_for_chat\|busy }`, `POST /api/presence/heartbeat` | Đặt trạng thái / báo còn hoạt động. |
@@ -307,3 +307,21 @@ Các route ghi trả `{ message, snapshot }` (snapshot cùng dạng `/api/social
 **Thông báo do Backend sở hữu:** `friend_request_received`, `friend_request_accepted` (chuông thông báo) và thông điệp kết bạn `friend_notice` (accepted/declined, hiện ở màn Lời mời, không vào chuông). Mỗi sự kiện đúng một thông báo (`UNIQUE(recipient_id, dedupe_key)`). Thông báo của người đang bị chặn (hai chiều) bị ẩn.
 
 Kiểm thử: `server/social.test.ts`. Không đổi: các endpoint B1.
+
+## 9. Thay đổi hợp đồng ở B3.1 – tương tác trực tiếp
+
+Cùng quy tắc B2: cần phiên; route GHI cần `X-Requested-With` và `X-Union-Account-Id` (thiếu ⇒ `400 ACCOUNT_HEADER_REQUIRED`, lệch ⇒ `409 ACCOUNT_MISMATCH`). Chủ sở hữu luôn lấy từ phiên. Backend dùng đồng hồ máy chủ cho hạn lời mời/phòng; người đã chặn mình không thấy lời mời/phòng/thẻ (không lộ).
+
+| Method & đường dẫn | Mô tả |
+|---|---|
+| `GET /api/interactions/sync?since=` | Snapshot cho polling: `serverTime`, `realtime` (`invites`, `cooldowns`, `activeRoom`, `icebreakerCards`), `messaging` (`messages` từ `since`, `preferences`, `icebreakerByPair`), `unread` (theo người), `profileIds`. Quyết định của đối phương bị ẩn tới khi cả hai kết nối. |
+| `POST /api/challenges/invites` | Gửi lời mời 3 phút (người lạ được phép; mời chéo ⇒ dùng lại lời mời). |
+| `POST /api/challenges/invites/:id/accept\|decline\|cancel` | Người nhận chấp nhận/từ chối (kèm chủ đề nhanh), người gửi hủy. Chấp nhận ⇒ vào thẳng phòng 3 phút (không có phòng chờ 60 giây). |
+| `POST /api/challenges/rooms/:id/messages`, `/prompt`, `/end`, `/decision` | Chat phòng (≤ 500 ký tự), đổi gợi ý, kết thúc sớm, chọn kết nối/không. Cả hai kết nối ⇒ tạo bạn bè. |
+| `POST /api/challenges/icebreakers`, `/:id/reply`, `/:id/dismiss` | Thẻ câu hỏi mở lời cho người Offline: gửi, trả lời, ẩn. |
+| `POST /api/safety-reports` | Báo cáo an toàn. |
+| `POST /api/messages/:partnerId` | Gửi tin nhắn riêng (≤ 2000 ký tự); chỉ bạn bè, không bị chặn (`403`). |
+| `POST /api/messages/:partnerId/read` | Đánh dấu đã đọc (kèm thông báo tin nhắn của người đó). |
+| `PUT /api/messages/:partnerId/pin`, `DELETE /api/messages/:partnerId` | Ghim / xóa hội thoại **một phía**. |
+
+Presence thêm `inChallenge?: true` (suy ra từ phòng đang hoạt động). Thông báo do Backend sở hữu thêm: `challenge_invite_received`, `challenge_invite_result`, `icebreaker_received`, `icebreaker_replied`, `challenge_mutual_connected`, `challenge_decision_closed`, `direct_message_received`. `POST /api/challenge/invite` (B1, bản tạm) không còn được Frontend dùng. Kiểm thử: `server/interaction.test.ts`.

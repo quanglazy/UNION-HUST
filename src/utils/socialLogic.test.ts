@@ -8,6 +8,7 @@ import {
   mergeServerPresence,
   missingProfileIds,
   presenceFromServer,
+  SERVER_NOTIFICATION_TYPES,
   serverProfileToStudentProfile,
   type SocialSnapshot,
 } from './socialLogic';
@@ -40,7 +41,7 @@ test('mergeServerPresence giữ id không được Backend trả về và giữ 
 });
 
 test('mergeServerNotifications: Backend sở hữu loại kết bạn, giữ thông báo cục bộ loại khác, sắp mới → cũ', () => {
-  const local = [notif('l1', 'friend_request_received', 10), notif('l2', 'direct_message_received', 20)];
+  const local = [notif('l1', 'friend_request_received', 10), notif('l2', 'feed_comment', 20)];
   const server = [notif('s1', 'friend_request_received', 30), notif('s2', 'friend_request_accepted', 5)];
   const merged = mergeServerNotifications(local, server);
   assert.deepEqual(merged.map((n) => n.id), ['s1', 'l2', 's2']);
@@ -62,4 +63,22 @@ test('friendshipStateFromSnapshot và serverProfileToStudentProfile', () => {
 
 test('missingProfileIds bỏ id đã có, trùng và bản thân', () => {
   assert.deepEqual(missingProfileIds(['me', 'a', 'a', 'b', ''], { b: {} }, 'me'), ['a']);
+});
+
+test('B3.1 – mergeServerPresence(trust): Backend quyết định "đang thử thách"; thông báo thử thách / tin nhắn thuộc Backend', () => {
+  const current: Record<string, UserPresenceRecord> = {
+    a: { ...presenceFromServer('a', 'online', 1), inChallenge: true },
+  };
+  const next = mergeServerPresence(
+    current,
+    { a: { status: 'ready_for_chat', updatedAt: 5 }, b: { status: 'online', updatedAt: 6, inChallenge: true } },
+    true
+  );
+  assert.equal(next.a.inChallenge, false, 'Backend không báo ⇒ đã rời phòng');
+  assert.equal(next.a.readyForChat, true);
+  assert.equal(getPresenceDisplayStatus(next.b), 'in_challenge');
+  for (const type of ['challenge_invite_received', 'challenge_invite_result', 'icebreaker_received', 'icebreaker_replied', 'challenge_mutual_connected', 'challenge_decision_closed', 'direct_message_received']) {
+    assert.ok(SERVER_NOTIFICATION_TYPES.has(type), type);
+  }
+  assert.equal(SERVER_NOTIFICATION_TYPES.has('feed_comment'), false, 'Bảng tin chưa có Backend (B3.2)');
 });

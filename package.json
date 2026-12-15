@@ -22,7 +22,7 @@
     "db:migrate:create": "tsx scripts/db-migrate.ts create",
     "test": "npm run test:unit && npm run test:db",
     "test:unit": "tsx --test src/utils/*.test.ts server/config/*.test.ts server/email.test.ts server/middleware/*.test.ts",
-    "test:db": "tsx --test --test-concurrency=1 server/database/*.test.ts server/auth.test.ts server/social.test.ts server/api.contract.test.ts server/server.integration.test.ts"
+    "test:db": "tsx --test --test-concurrency=1 server/database/*.test.ts server/auth.test.ts server/social.test.ts server/interaction.test.ts server/api.contract.test.ts server/server.integration.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

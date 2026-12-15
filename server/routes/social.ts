@@ -50,7 +50,12 @@ function parseIdList(raw: unknown, max: number): string[] {
   return out;
 }
 
-export function createSocialRouter({ sessions }: RouteDeps, social: SocialStore): Router {
+/** B3.1: móc để Backend tương tác hủy lời mời / kết thúc phòng 3 phút khi một người chặn người kia. */
+export interface SocialHooks {
+  onBlock?: (blockerId: string, blockedId: string) => Promise<void>;
+}
+
+export function createSocialRouter({ sessions }: RouteDeps, social: SocialStore, hooks: SocialHooks = {}): Router {
   const router = express.Router();
 
   async function requireSession(req: Request, res: Response): Promise<AuthenticatedSession | null> {
@@ -152,7 +157,9 @@ export function createSocialRouter({ sessions }: RouteDeps, social: SocialStore)
 
   // ---- Chặn ----
   router.put('/api/blocks/:userId', verifyMutationCsrf, handler('write', async (auth, req, res) => {
-    const result = await social.block(auth.user.id, cleanId(req.params.userId));
+    const targetId = cleanId(req.params.userId);
+    const result = await social.block(auth.user.id, targetId);
+    await hooks.onBlock?.(auth.user.id, targetId);
     await respondWithSnapshot(auth, res, result.message);
   }));
 

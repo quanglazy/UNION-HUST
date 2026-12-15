@@ -1,4 +1,4 @@
-import {
+import type {
   ChallengePrompt,
   ChallengeRoomMessage,
   ConnectionDecisionChoice,
@@ -15,12 +15,12 @@ import {
   SafetyReportRecord,
   StudentProfile,
   UserPresenceRecord,
-} from '../types/union';
+} from '../types/union.ts';
 import {
   getBlockRelation,
   isBlockedBetween,
-} from './friendshipLogic';
-import { formatCountdown, getSharedInterests } from './unionLogic';
+} from './friendshipLogic.ts';
+import { formatCountdown, getSharedInterests } from './unionLogic.ts';
 
 export const INVITE_DURATION_MS = 3 * 60 * 1000; // 03:00 waiting timer
 export const READY_ROOM_TIMEOUT_MS = 60 * 1000; // 60s max wait in Ready Room

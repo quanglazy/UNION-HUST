@@ -1,17 +1,17 @@
-import {
+import type {
   ConversationListItem,
   DirectMessageRecord,
   FriendshipStoreState,
   MessagingStoreState,
   StudentProfile,
   UserConversationPreference,
-} from '../types/union';
+} from '../types/union.ts';
 import {
   canonicalFriendPairKey,
   getBlockRelation,
   getFriendIdsForUser,
   resolveFriendshipStatus,
-} from './friendshipLogic';
+} from './friendshipLogic.ts';
 
 export function formatMessageClockTime(timestampMs: number): string {
   const d = new Date(timestampMs);

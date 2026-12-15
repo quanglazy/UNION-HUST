@@ -1,4 +1,4 @@
-import {
+import type {
   AppNotificationItem,
   AppNotificationTarget,
   AppNotificationType,
@@ -6,8 +6,8 @@ import {
   FriendshipStoreState,
   RealtimeChatStoreState,
   ScreenId,
-} from '../types/union';
-import { isBlockedBetween } from './friendshipLogic';
+} from '../types/union.ts';
+import { isBlockedBetween } from './friendshipLogic.ts';
 
 export const MAX_STORED_NOTIFICATIONS = 60;
 

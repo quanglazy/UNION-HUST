@@ -1,10 +1,10 @@
-import {
+import type {
   ConsentChoice,
   FeedPost,
   MomentReaction,
   MutualStatus,
   ReactionLabel,
-} from '../types/union';
+} from '../types/union.ts';
 
 /**
  * Toggles an interest tag. Supports selecting more than 3 interests

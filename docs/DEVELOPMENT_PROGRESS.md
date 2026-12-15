@@ -10,7 +10,8 @@
 | B0 | Rà soát hiện trạng, chốt kiến trúc (PostgreSQL, Ably, Express trên Vercel) | ✅ |
 | **B1** | Nền tảng Backend (T0–T8, T7.1, B1-FINAL) | ✅ **Hoàn thành** – tag `b1-complete` |
 | **B2** | Hồ sơ, Khám phá, Kết bạn, Thông báo, Online/Offline giữa các tài khoản thật | ✅ **Hoàn thành** – tag `b2-complete` (chờ nghiệm thu) |
-| B3 | Thử thách 3 phút, Tin nhắn, Bảng tin, lưu trữ hình ảnh thật | Chưa bắt đầu |
+| **B3.1** | Thử thách 3 phút và Tin nhắn giữa người dùng thật | ✅ **Hoàn thành** – tag `b3.1-complete` (chờ nghiệm thu) |
+| B3.2 | Bảng tin, lưu trữ hình ảnh thật, ẩn gợi ý | Chưa bắt đầu |
 | B4 | Kiểm thử tổng thể, sửa lỗi, triển khai website | Chưa bắt đầu |
 
 Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-FINAL**.
@@ -60,6 +61,8 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 | B1-T7.1 | 112 | 210 | 322 | |
 | B1-T8 | 122 | 210 | 332 | |
 | **B1-FINAL** | **126** | **215** | **341** | 0 lỗi, 0 bỏ qua, 0 todo |
+| B2 | 131 | 217 | 348 | |
+| **B3.1** | **135** | **219** | **354** | 0 lỗi |
 
 - Ở mọi mốc, `bun run lint` và `bun run build` đều đạt. Bài kiểm thử cũ không bị xóa hay đơn giản hóa.
 - **Kiểm thử trình duyệt B1-FINAL** (Chrome headless, chỉ database test, cả dev và bản build production cục bộ):
@@ -79,7 +82,7 @@ Các nhiệm vụ T9–T12 của kế hoạch cũ đã được gộp vào **B1-
 
 | # | Hạn chế | Xử lý dự kiến |
 |---|---|---|
-| L1 | ~~Khám phá, Kết bạn, Online/Offline, thông báo kết bạn~~ đã có Backend ở **B2**. Còn là state trình duyệt (mất khi F5/đăng xuất): Thử thách 3 phút, Tin nhắn, Bảng tin và thông báo của chúng | B3 (API + Ably) |
+| L1 | ~~Khám phá, Kết bạn, Online/Offline, thông báo kết bạn~~ đã có Backend ở **B2**. Thử thách 3 phút, Tin nhắn đã có Backend ở **B3.1**. Còn là state trình duyệt: Bảng tin và thông báo của Bảng tin | B3.2 |
 | L2 | Ảnh thư viện / ảnh đại diện tải lên lưu IndexedDB trên máy (không mã hóa, không đồng bộ giữa thiết bị) | B3 (lưu trữ ảnh thật) |
 | L3 | Chưa cấu hình Resend thật. Quên mật khẩu: nếu nhà cung cấp email phản hồi chậm hơn 1 giây thì vẫn lộ chênh lệch thời gian (R1′) | Trước khi bật email thật (B4) |
 | L4 | `POST /api/auth/verify-email` trả về thông tin tài khoản cho cả người chưa đăng nhập – cần rà soát bớt dữ liệu không cần thiết | Trước production (B4) |
@@ -101,6 +104,15 @@ Các lỗi đã biết nhưng giữ nguyên theo quyết định (D1, D3, D4, D6
 - **Kiểm thử:** `test:unit` 131 (+5), `test:db` 217 (+2 bộ mới; cập nhật kỳ vọng số bảng / số migration trong `migrations.test.ts`, `runtime.test.ts`, thêm kiểm tra drift cho bảng xã hội); `lint`, `build` đạt. Trình duyệt (Chrome, 2 phiên độc lập, database test, dev và bản build production): 20/20 bước đạt, console không lỗi – Khám phá/lọc, gửi–chấp nhận–từ chối–hủy lời mời, thông báo + điều hướng, chặn/bỏ chặn, presence 4 trạng thái, F5, đăng xuất/đăng nhập lại.
 - **Lỗi tìm thấy khi kiểm thử trình duyệt và đã sửa:** hồ sơ người đã chặn không tải lại được sau F5 ⇒ danh sách chặn rỗng, không bỏ chặn được.
 - **Hạn chế B2:** (a) database dev chưa được migrate (theo quy tắc không đụng dev) – chủ dự án chạy `bun run db:migrate` trước khi dùng; (b) chưa có nút "Hủy kết bạn" trên giao diện (API đã có, UI chưa thuộc bản đã nghiệm thu); (c) polling 15 giây nên thông báo/presence có độ trễ tối đa ~15 giây (heartbeat hết hạn 90 giây); (d) ảnh đại diện tải lên là data URL tối đa ~480KB nằm trong hồ sơ ⇒ danh sách Khám phá giới hạn 30 (tối đa 50) hồ sơ mỗi lần, chờ lưu trữ ảnh thật ở B3; (e) tin nhắn, Thử thách 3 phút, Bảng tin và các thông báo của chúng vẫn là state cục bộ (B3); (f) "Ẩn gợi ý này" vẫn chỉ lưu trong bộ nhớ; (g) nhiều tab: heartbeat tự động làm tab cũ phát hiện lệch tài khoản sớm hơn (hiện thông báo 409 chuẩn).
+
+## 7. B3.1 – Tương tác trực tiếp giữa người dùng thật (chờ nghiệm thu)
+
+- **Backend:** migration `20261215150000000_interaction-foundation` (8 bảng: lời mời, thời gian chờ, phòng 3 phút, thẻ mở lời, báo cáo, tin nhắn, cài đặt hội thoại, thẻ mở lời của hội thoại; đã vào schema readiness); `server/interaction/interactionStore.ts`, `server/routes/interaction.ts`. Quy tắc nghiệp vụ **tái sử dụng đúng các hàm thuần đã nghiệm thu** (`presenceInviteLogic`, `messagingLogic`, `friendshipLogic`) chạy trên máy chủ với đồng hồ máy chủ; Backend quyết định hạn lời mời/phòng (hết hạn được xử lý ở mỗi lần gọi và mỗi lần đồng bộ), quyết định kết nối hai chiều (lựa chọn của bên kia bị ẩn cho tới khi cả hai cùng kết nối), chỉ bạn bè mới nhắn riêng, chặn được kiểm tra ở mọi thao tác (chặn trong phòng ⇒ phòng kết thúc). Mỗi thao tác chạy trong transaction, khóa dòng người dùng theo thứ tự id (chống đua: mời chéo ⇒ 1 lời mời, chấp nhận hai lần ⇒ 1 phòng). Hợp đồng: `docs/API_CONTRACT.md` mục 9.
+- **Frontend (UI giữ nguyên):** `src/utils/interactionApi.ts`, `interactionLogic.ts`; `App.tsx` nối lời mời, phòng chat, quyết định kết nối, thẻ mở lời, báo cáo, tin nhắn (gửi/ghim/xóa một phía/đã đọc) qua API cho tài khoản thật. Polling: 2 giây khi có thử thách/lời mời, 2,5 giây khi mở chat, 10 giây lúc rảnh, 30 giây khi tab ẩn. Thêm mục **“Hủy kết bạn”** trong menu ⋯ của hội thoại bạn bè (có hộp xác nhận). Demo (dev) không đổi.
+- **Thông báo:** lời mời/kết quả thử thách, thẻ mở lời, kết nối thành công/đóng quyết định, tin nhắn mới (do Backend sở hữu); huy hiệu Tin nhắn của tài khoản thật = số hội thoại có tin chưa đọc; bấm thông báo mở đúng hội thoại và đánh dấu đã đọc.
+- **Kiểm thử:** `test:unit` 135 (+4), `test:db` 219 (+2: toàn bộ luồng + đồng thời; cập nhật kỳ vọng số bảng/migration), `lint`, `build` đạt. **Trình duyệt** (hai Chrome độc lập, hai tài khoản thật, chỉ database test): mời giữa người lạ, hủy, từ chối + chờ gửi lại, hết hạn do Backend, chấp nhận ⇒ vào phòng, chat phòng (~1,5–2 giây), F5 giữa phòng khôi phục phòng + tin nhắn, kết thúc sớm, quyết định bị ẩn tới khi cả hai kết nối, kết nối hai chiều ⇒ bạn bè, nhắn riêng + chưa đọc + lịch sử sau F5, Hủy kết bạn ⇒ chat chỉ đọc và API gửi bị 403, thẻ mở lời cho người Offline, chặn giữa phòng, mở chat từ thông báo. Console chỉ có 404 favicon.
+- **Lỗi tìm thấy khi kiểm thử và đã sửa:** người nhận chỉ thấy tin sau ~10 giây vì chu kỳ polling chưa đổi sang nhanh ngay khi vào phòng ⇒ thêm poll tức thì khi chuyển sang chế độ nhanh.
+- **Hạn chế B3.1:** (a) database dev cần `bun run db:migrate` (không đụng dev); (b) độ trễ ~2 giây (polling, chưa Ably); (c) hết hạn xử lý lười (khi có yêu cầu của một trong hai bên), không có tiến trình nền; (d) Bảng tin, ảnh thật, ẩn gợi ý vẫn thuộc B3.2; (e) tin nhắn tối đa 2000 ký tự, chat phòng 500; (f) trạng thái 'đang thử thách' của presence được suy ra từ phòng đang hoạt động.
 
 ## Quy tắc làm việc tiết kiệm token
 

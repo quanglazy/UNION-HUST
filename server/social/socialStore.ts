@@ -90,6 +90,8 @@ export interface FriendNoticeDto {
 export interface PresenceDto {
   status: PresenceStatus;
   updatedAt: number;
+  /** B3.1: đang ở trong phòng thử thách 3 phút (do Backend suy ra từ phòng đang diễn ra; chỉ có khi true). */
+  inChallenge?: true;
 }
 
 export interface SocialSnapshot {
@@ -302,6 +304,14 @@ export class SocialStore {
     );
     const byId = new Map(res.rows.map((r) => [r.user_id, r]));
     for (const id of ids) out[id] = effectivePresence(byId.get(id), now);
+    const rooms = await this.pool.query<{ user_a: string; user_b: string }>(
+      "SELECT user_a, user_b FROM challenge_rooms WHERE status = 'active' AND ends_at > $2 AND (user_a = ANY($1::text[]) OR user_b = ANY($1::text[]))",
+      [ids, now]
+    );
+    for (const r of rooms.rows) {
+      if (out[r.user_a]) out[r.user_a] = { ...out[r.user_a], inChallenge: true };
+      if (out[r.user_b]) out[r.user_b] = { ...out[r.user_b], inChallenge: true };
+    }
     return out;
   }
 

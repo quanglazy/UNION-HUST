@@ -19,6 +19,7 @@ import {
   Sparkles,
   Trash2,
   User,
+  UserMinus,
   Users,
   X,
 } from 'lucide-react';
@@ -109,6 +110,8 @@ interface MessagesScreenProps {
   onDeleteConversation: (userId: string) => void;
   onBlockUser: (userId: string) => void;
   onUnblockUser: (userId: string) => void;
+  /** B3.1: hủy kết bạn (chỉ hiện cho tài khoản thật đang là bạn bè). */
+  onUnfriendUser?: (userId: string) => void;
   onOpenBlockedSettings: () => void;
   onGoToDiscover?: () => void;
   onGoToFriendRequests?: () => void;
@@ -136,6 +139,7 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
   onDeleteConversation,
   onBlockUser,
   onUnblockUser,
+  onUnfriendUser,
   onOpenBlockedSettings,
   onGoToDiscover,
   onGoToFriendRequests,
@@ -156,6 +160,9 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
     null
   );
   const [confirmUnblockUserId, setConfirmUnblockUserId] = useState<
+    string | null
+  >(null);
+  const [confirmUnfriendUserId, setConfirmUnfriendUserId] = useState<
     string | null
   >(null);
 
@@ -258,6 +265,9 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
     : null;
   const confirmUnblockPartner = confirmUnblockUserId
     ? profilesById[confirmUnblockUserId]
+    : null;
+  const confirmUnfriendPartner = confirmUnfriendUserId
+    ? profilesById[confirmUnfriendUserId]
     : null;
 
   const isComposerLocked = Boolean(
@@ -847,6 +857,23 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
             <span>Xóa cuộc trò chuyện</span>
           </button>
 
+          {onUnfriendUser && menuConversation.isFriend && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="menu-action-unfriend"
+              onClick={() => {
+                const targetId = menuPartner.id;
+                setOpenMenu(null);
+                setConfirmUnfriendUserId(targetId);
+              }}
+              className="w-full min-h-[42px] px-3 rounded-xl text-left text-xs font-semibold text-[#B4233C] hover:bg-[#FFF5F7] flex items-center gap-2.5 transition-colors"
+            >
+              <UserMinus className="w-4 h-4 shrink-0" />
+              <span>Hủy kết bạn</span>
+            </button>
+          )}
+
           {menuConversation.blockRelation === 'blocked_by_me' ? (
             <button
               type="button"
@@ -981,6 +1008,56 @@ export const MessagesScreen: React.FC<MessagesScreenProps> = ({
                 className="min-h-[46px] rounded-2xl bg-[#D92D4A] text-white text-sm font-semibold hover:bg-[#B4233C] disabled:opacity-55"
               >
                 Chặn người dùng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal 4: Unfriend (B3.1) */}
+      {onUnfriendUser && confirmUnfriendUserId && confirmUnfriendPartner && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Xác nhận hủy kết bạn với ${confirmUnfriendPartner.name}`}
+          data-testid="confirm-unfriend-modal"
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+        >
+          <div className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl border border-[#E8EAF1] p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-[#FFF5F7] text-[#B4233C] flex items-center justify-center shrink-0">
+                <UserMinus className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="font-display text-base font-bold text-[#20243A]">
+                  Hủy kết bạn với {confirmUnfriendPartner.name}?
+                </h2>
+                <p className="text-sm text-[#747B91] leading-relaxed">
+                  Hai bạn sẽ không còn nhắn tin được cho nhau. Lịch sử tin nhắn cũ vẫn được giữ ở chế độ chỉ đọc và hai bạn có thể kết bạn lại bất cứ lúc nào.
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                data-testid="confirm-unfriend-cancel-btn"
+                onClick={() => setConfirmUnfriendUserId(null)}
+                className="min-h-[46px] rounded-2xl bg-[#F8F9FC] border border-[#E8EAF1] text-sm font-semibold text-[#20243A] hover:border-[#6C63FF]"
+              >
+                Giữ kết bạn
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-unfriend-submit-btn"
+                disabled={busyActionKey === `unfriend-${confirmUnfriendUserId}`}
+                onClick={() => {
+                  const targetId = confirmUnfriendUserId;
+                  setConfirmUnfriendUserId(null);
+                  onUnfriendUser(targetId);
+                }}
+                className="min-h-[46px] rounded-2xl bg-[#D92D4A] text-white text-sm font-semibold hover:bg-[#B4233C] disabled:opacity-55"
+              >
+                Hủy kết bạn
               </button>
             </div>
           </div>

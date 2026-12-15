@@ -29,8 +29,10 @@ export interface ServerProfile {
   matchReason: string;
 }
 
+export type ServerPresence = { status: ServerPresenceStatus; updatedAt: number; inChallenge?: boolean };
+
 export type ServerDiscoverProfile = ServerProfile & {
-  presence: { status: ServerPresenceStatus; updatedAt: number };
+  presence: ServerPresence;
 };
 
 export interface SocialSnapshot {
@@ -41,14 +43,21 @@ export interface SocialSnapshot {
   notifications: AppNotificationItem[];
   friendNotices: FriendshipStoreState['notifications'];
   unreadCount: number;
-  presence: Record<string, { status: ServerPresenceStatus; updatedAt: number }>;
+  presence: Record<string, ServerPresence>;
   profileIds: string[];
 }
 
-/** Loại thông báo do Backend sở hữu; các loại khác (tin nhắn, bảng tin, thử thách…) vẫn là state cục bộ tới B3. */
+/** Loại thông báo do Backend sở hữu (B2: kết bạn; B3.1: thử thách, thẻ mở lời, tin nhắn). Bảng tin vẫn là state cục bộ tới B3.2. */
 export const SERVER_NOTIFICATION_TYPES: ReadonlySet<string> = new Set([
   'friend_request_received',
   'friend_request_accepted',
+  'challenge_invite_received',
+  'challenge_invite_result',
+  'icebreaker_received',
+  'icebreaker_replied',
+  'challenge_mutual_connected',
+  'challenge_decision_closed',
+  'direct_message_received',
 ]);
 
 export function friendshipStateFromSnapshot(snapshot: SocialSnapshot): FriendshipStoreState {
@@ -81,14 +90,16 @@ export function serverProfileToStudentProfile(p: ServerProfile): StudentProfile 
 export function presenceFromServer(
   userId: string,
   status: ServerPresenceStatus,
-  updatedAt: number
+  updatedAt: number,
+  inChallenge = false
 ): UserPresenceRecord {
   return createUserPresence(
     userId,
     {
-      online: status !== 'offline',
+      online: status !== 'offline' || inChallenge,
       readyForChat: status === 'ready_for_chat',
       busy: status === 'busy',
+      inChallenge,
       isSimulated: false,
       updatedAt,
     },
@@ -99,12 +110,17 @@ export function presenceFromServer(
 /** Gộp presence từ Backend vào bản đồ presence hiện có (không xóa các id Backend không trả về). */
 export function mergeServerPresence(
   current: Record<string, UserPresenceRecord>,
-  serverPresence: SocialSnapshot['presence']
+  serverPresence: SocialSnapshot['presence'],
+  /** B3.1: true ⇒ Backend quyết định "đang thử thách" (inChallenge); false ⇒ giữ cờ cục bộ (hành vi B2, dùng cho kiểm thử cũ). */
+  trustServerChallenge = false
 ): Record<string, UserPresenceRecord> {
   const next = { ...current };
   for (const [id, p] of Object.entries(serverPresence)) {
+    if (trustServerChallenge) {
+      next[id] = presenceFromServer(id, p.status, p.updatedAt, p.inChallenge === true);
+      continue;
+    }
     const existing = current[id];
-    // Giữ inChallenge cục bộ (Thử thách 3 phút chưa có Backend – B3).
     const record = presenceFromServer(id, p.status, p.updatedAt);
     next[id] = existing?.inChallenge && record.online ? { ...record, inChallenge: true, busy: false, readyForChat: false } : record;
   }
